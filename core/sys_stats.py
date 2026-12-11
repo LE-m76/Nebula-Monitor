@@ -1,0 +1,195 @@
+"""系统采集层：CPU / 内存 / 磁盘 / 基础信息。
+
+所有采集均为只读，不修改系统状态。
+"""
+from __future__ import annotations
+
+import os
+import platform
+import time
+from dataclasses import dataclass, field
+from functools import lru_cache
+
+import psutil
+
+
+@dataclass
+class CpuStats:
+    percent: float = 0.0
+    cores: int = 0
+    logical: int = 0
+    per_core: list[float] = field(default_factory=list)
+    freq_mhz: float | None = None
+    temp_c: float | None = None
+    model: str = ""
+
+
+@dataclass
+class MemStats:
+    total_bytes: int = 0
+    used_bytes: int = 0
+    available_bytes: int = 0
+    percent: float = 0.0
+    # 提交内存（虚拟内存）
+    commit_total_bytes: int = 0
+    commit_used_bytes: int = 0
+
+
+@dataclass
+class DiskStats:
+    device: str
+    mount: str
+    total_bytes: int
+    used_bytes: int
+    free_bytes: int
+    percent: float
+
+
+@dataclass
+class SystemInfo:
+    os_name: str
+    os_version: str
+    hostname: str
+    uptime_seconds: int
+    cpu_model: str
+
+
+def _read_cpu_model() -> str:
+    """读取 CPU 型号（结果缓存，避免每次刷新都读注册表）。"""
+    return _cpu_model_cached()
+
+
+@lru_cache(maxsize=1)
+def _cpu_model_cached() -> str:
+    """读取 CPU 型号，失败时回退到平台信息。"""
+    try:
+        if platform.system() == "Windows":
+            # psutil 不直接给型号，用 WMI 只读查询
+            import winreg  # noqa: F401
+
+            key = r"HARDWARE\DESCRIPTION\System\CentralProcessor\0"
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key) as k:
+                name, _ = winreg.QueryValueEx(k, "ProcessorNameString")
+                return name.strip()
+    except Exception:
+        pass
+    return platform.processor() or "Unknown CPU"
+
+
+def collect_cpu() -> CpuStats:
+    stats = CpuStats()
+    stats.percent = psutil.cpu_percent(interval=0.0)
+    stats.logical = psutil.cpu_count(logical=True) or 0
+    stats.cores = psutil.cpu_count(logical=False) or stats.logical
+    stats.per_core = psutil.cpu_percent(interval=0.0, percpu=True) or []
+    try:
+        freq = psutil.cpu_freq()
+        if freq is not None:
+            stats.freq_mhz = round(freq.current, 1)
+    except Exception:
+        stats.freq_mhz = None
+    stats.temp_c = _read_cpu_temp()
+    stats.model = _read_cpu_model()
+    return stats
+
+
+def _read_cpu_temp() -> float | None:
+    """尽力读取 CPU 温度；多数桌面平台读不到，返回 None。"""
+    try:
+        temps = psutil.sensors_temperatures()
+        if not temps:
+            return None
+        for entries in temps.values():
+            for entry in entries:
+                if entry.current:
+                    return round(entry.current, 1)
+    except Exception:
+        return None
+    return None
+
+
+def collect_memory() -> MemStats:
+    vm = psutil.virtual_memory()
+    stats = MemStats(
+        total_bytes=vm.total,
+        used_bytes=vm.used,
+        available_bytes=vm.available,
+        percent=vm.percent,
+    )
+    try:
+        swap = psutil.swap_memory()
+        stats.commit_total_bytes = swap.total
+        stats.commit_used_bytes = swap.used
+    except Exception:
+        stats.commit_total_bytes = 0
+        stats.commit_used_bytes = 0
+    return stats
+
+
+def collect_disks() -> list[DiskStats]:
+    disks: list[DiskStats] = []
+    seen: set[str] = set()
+    for part in psutil.disk_partitions(all=False):
+        # 跳过光驱、虚拟盘等不可用设备
+        if part.fstype in ("", "iso9660", "udf", "cdrom"):
+            continue
+        try:
+            usage = psutil.disk_usage(part.mountpoint)
+        except (OSError, PermissionError):
+            continue
+        key = part.mountpoint
+        if key in seen:
+            continue
+        seen.add(key)
+        disks.append(
+            DiskStats(
+                device=part.device,
+                mount=part.mountpoint,
+                total_bytes=usage.total,
+                used_bytes=usage.used,
+                free_bytes=usage.free,
+                percent=usage.percent,
+            )
+        )
+    return disks
+
+
+def collect_system_info() -> SystemInfo:
+    uname = platform.uname()
+    uptime = int(time.time() - psutil.boot_time())
+    return SystemInfo(
+        os_name=f"{uname.system} {uname.release}",
+        os_version=platform.version(),
+        hostname=uname.node,
+        uptime_seconds=max(uptime, 0),
+        cpu_model=_read_cpu_model(),
+    )
+
+
+def fmt_bytes(num: int) -> str:
+    """把字节数格式化为可读字符串。"""
+    if num is None:
+        return "-"
+    value = float(num)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if value < 1024 or unit == "TB":
+            break
+        value /= 1024
+    if unit == "B":
+        return f"{int(value)} {unit}"
+    return f"{value:.1f} {unit}"
+
+
+def fmt_uptime(seconds: int) -> str:
+    """把秒数格式化为 天/时/分。"""
+    days, rem = divmod(seconds, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes, _ = divmod(rem, 60)
+    parts = []
+    if days:
+        parts.append(f"{days} 天")
+    if hours:
+        parts.append(f"{hours} 时")
+    if minutes or not parts:
+        parts.append(f"{minutes} 分")
+    return "".join(parts)
