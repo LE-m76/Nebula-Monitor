@@ -19,44 +19,55 @@ def powershell(script, timeout=35):
 
 
 def bluetooth_devices():
-    # AEP enumerates both classic and LE devices and reports actual connection state.
+    """列出当前已连接的蓝牙设备。
+
+    走 PnP（Get-PnpDevice + 设备属性），不再用 WinRT 的 AEP 枚举：
+    后者在本机实测单次调用超过 30 秒，很容易把整次查询拖到超时。
+    """
     script = r'''
-$ErrorActionPreference = 'Stop'
+$ErrorActionPreference = 'Continue'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-Add-Type -AssemblyName System.Runtime.WindowsRuntime
-$null = [Windows.Devices.Enumeration.DeviceInformation,Windows.Devices.Enumeration,ContentType=WindowsRuntime]
-$null = [Windows.Devices.Enumeration.DeviceInformationKind,Windows.Devices.Enumeration,ContentType=WindowsRuntime]
-$asTask = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.IsGenericMethod -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' } | Select-Object -First 1
-$selector = '(System.Devices.Aep.ProtocolId:="{e0cbf06c-cd8b-4647-bb8a-263b43f0f974}" OR System.Devices.Aep.ProtocolId:="{bb7bb05e-5972-42b5-94fc-76eaa7084d49}") AND System.Devices.Aep.IsConnected:=System.StructuredQueryType.Boolean#True'
-$props = [string[]]@('System.Devices.Aep.IsConnected','System.Devices.Aep.DeviceAddress','System.Devices.Aep.ContainerId')
-$op = [Windows.Devices.Enumeration.DeviceInformation]::FindAllAsync($selector,$props,[Windows.Devices.Enumeration.DeviceInformationKind]::AssociationEndpoint)
-$task = $asTask.MakeGenericMethod([Windows.Devices.Enumeration.DeviceInformationCollection,Windows.Devices.Enumeration,ContentType=WindowsRuntime]).Invoke($null,@($op))
-if (-not $task.Wait(40000)) { throw '蓝牙设备查询超时，请检查蓝牙开关后重试' }
+$batKey = '{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2'
+$devs = @(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue |
+    Where-Object { $_.InstanceId -match '^BTH(ENUM|LE)\\Dev_[0-9A-Fa-f]{12}' -and $_.Status -eq 'OK' })
 $battery = @{}
-Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match '^BTH' } | ForEach-Object {
-    $p = Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName '{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2' -ErrorAction SilentlyContinue
-    if ($null -ne $p.Data -and [int]$p.Data -ge 0 -and [int]$p.Data -le 100) {
-        $cid = (Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName 'DEVPKEY_Device_ContainerId' -ErrorAction SilentlyContinue).Data
-        if ($cid) { $battery[$cid.ToString().ToLower()] = [int]$p.Data }
+if ($devs.Count -gt 0) {
+    $ids = [string[]]($devs | ForEach-Object { $_.InstanceId })
+    foreach ($p in (Get-PnpDeviceProperty -InstanceId $ids -KeyName $batKey -ErrorAction SilentlyContinue)) {
+        try {
+            if ($null -ne $p.Data -and [int]$p.Data -ge 0 -and [int]$p.Data -le 100) {
+                $battery[$p.InstanceId.ToLower()] = [int]$p.Data
+            }
+        } catch { }
     }
 }
-$rows = @($task.Result | ForEach-Object {
-    $cid = [string]$_.Properties['System.Devices.Aep.ContainerId']
-    $level = $null
-    if ($battery.ContainsKey($cid.ToLower())) { $level = $battery[$cid.ToLower()] }
-    $transport = if ($_.Id -like 'BluetoothLE#*') { '蓝牙 LE' } else { '经典蓝牙' }
-    [PSCustomObject]@{name=$_.Name;transport=$transport;address=[string]$_.Properties['System.Devices.Aep.DeviceAddress'];battery=$level;connected=$true}
+$rows = @($devs | ForEach-Object {
+    $id = $_.InstanceId
+    $addr = $null
+    if ($id -match 'Dev_([0-9A-Fa-f]{12})') {
+        $hex = $matches[1].ToUpper()
+        $addr = (($hex -split '(.{2})' | Where-Object { $_ }) -join ':')
+    }
+    $transport = if ($id -like 'BTHLE*') { '蓝牙 LE' } else { '经典蓝牙' }
+    [PSCustomObject]@{name=[string]$_.FriendlyName;transport=$transport;address=$addr;
+                      battery=$battery[$id.ToLower()];connected=$true}
 })
-ConvertTo-Json -InputObject $rows -Compress
+ConvertTo-Json -InputObject $rows -Compress -Depth 4
 '''
-    raw = powershell(script, timeout=75)
-    rows = json.loads(raw or "[]")
+    raw = powershell(script, timeout=40)
+    try:
+        rows = json.loads(raw or "[]")
+    except json.JSONDecodeError:
+        return []
+    if isinstance(rows, dict):
+        rows = [rows]
     seen, result = set(), []
     for row in rows:
-        key = row["address"] or row["name"]
-        if key not in seen:
-            seen.add(key)
-            result.append(row)
+        key = (row.get("address") or row.get("name") or "").lower()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        result.append(row)
     return result
 
 
