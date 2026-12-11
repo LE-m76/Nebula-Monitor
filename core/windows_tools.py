@@ -40,6 +40,47 @@ if ($devs.Count -gt 0) {
             }
         } catch { }
     }
+    # 批量查询偶尔会漏掉个别设备，对缺失项再补一次
+    $missing = @($devs | Where-Object { -not $battery.ContainsKey($_.InstanceId.ToLower()) } |
+        ForEach-Object { $_.InstanceId })
+    if ($missing.Count -gt 0 -and $missing.Count -lt $ids.Count) {
+        foreach ($p in (Get-PnpDeviceProperty -InstanceId ([string[]]$missing) -KeyName $batKey -ErrorAction SilentlyContinue)) {
+            try {
+                if ($null -ne $p.Data -and [int]$p.Data -ge 0 -and [int]$p.Data -le 100) {
+                    $battery[$p.InstanceId.ToLower()] = [int]$p.Data
+                }
+            } catch { }
+        }
+    }
+}
+# 设备类别：同一容器下的键盘/鼠标/音频节点能反映这台蓝牙设备到底是什么
+$kindByContainer = @{}
+$interest = @('Keyboard','Mouse','AudioEndpoint','Media','Image','Camera','PortableDevice')
+$typed = @(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue |
+    Where-Object { $interest -contains $_.Class })
+if ($typed.Count -gt 0) {
+    $clsByInst = @{}
+    foreach ($t in $typed) { $clsByInst[$t.InstanceId] = $t.Class }
+    # 复合设备会同时出现键盘/鼠标节点，按优先级取更能代表设备的那一个
+    $rank = @{ 'keyboard' = 5; 'mouse' = 4; 'audioendpoint' = 3; 'media' = 2;
+               'image' = 1; 'camera' = 1; 'portabledevice' = 1 }
+    foreach ($p in (Get-PnpDeviceProperty -InstanceId ([string[]]($typed | ForEach-Object { $_.InstanceId })) `
+            -KeyName 'DEVPKEY_Device_ContainerId' -ErrorAction SilentlyContinue)) {
+        if (-not $p.Data -or -not $clsByInst.ContainsKey($p.InstanceId)) { continue }
+        $cid = $p.Data.ToString().ToLower()
+        $cls = $clsByInst[$p.InstanceId]
+        $cur = $kindByContainer[$cid]
+        if (-not $cur -or $rank[$cls.ToLower()] -gt $rank[$cur.ToLower()]) {
+            $kindByContainer[$cid] = $cls
+        }
+    }
+}
+$containerOf = @{}
+if ($devs.Count -gt 0) {
+    foreach ($p in (Get-PnpDeviceProperty -InstanceId ([string[]]($devs | ForEach-Object { $_.InstanceId })) `
+            -KeyName 'DEVPKEY_Device_ContainerId' -ErrorAction SilentlyContinue)) {
+        if ($p.Data) { $containerOf[$p.InstanceId.ToLower()] = $p.Data.ToString().ToLower() }
+    }
 }
 $rows = @($devs | ForEach-Object {
     $id = $_.InstanceId
@@ -49,8 +90,11 @@ $rows = @($devs | ForEach-Object {
         $addr = (($hex -split '(.{2})' | Where-Object { $_ }) -join ':')
     }
     $transport = if ($id -like 'BTHLE*') { '蓝牙 LE' } else { '经典蓝牙' }
+    $cid = $containerOf[$id.ToLower()]
+    $class = ''
+    if ($cid -and $kindByContainer.ContainsKey($cid)) { $class = $kindByContainer[$cid] }
     [PSCustomObject]@{name=[string]$_.FriendlyName;transport=$transport;address=$addr;
-                      battery=$battery[$id.ToLower()];connected=$true}
+                      battery=$battery[$id.ToLower()];class=$class;connected=$true}
 })
 ConvertTo-Json -InputObject $rows -Compress -Depth 4
 '''
