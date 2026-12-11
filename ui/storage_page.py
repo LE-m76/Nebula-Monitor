@@ -664,7 +664,7 @@ class StoragePage(FeaturePage):
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(16)
 
-        nav = Card(padding=16, spacing=12)
+        nav = self.nav_card = Card(padding=16, spacing=12)
         row = QHBoxLayout()
         row.setSpacing(4)
         self.back_btn = TransparentToolButton(FIF.LEFT_ARROW)
@@ -753,6 +753,18 @@ class StoragePage(FeaturePage):
         self.scan_inline.hide()
         v.addWidget(self.scan_inline)
 
+        # 首次扫描：结果区先占位，扫完原地填内容（不再单独占一个没有导航的扫描页）
+        self.scan_placeholder = Card(padding=32)
+        self.ph_title = StrongBodyLabel("正在扫描")
+        self.ph_title.setAlignment(Qt.AlignCenter)
+        self.scan_placeholder.body.addWidget(self.ph_title)
+        self.ph_label = BodyLabel("完成后这里会显示各文件夹的占用")
+        self.ph_label.setAlignment(Qt.AlignCenter)
+        self.ph_label.setWordWrap(True)
+        self.scan_placeholder.body.addWidget(self.ph_label)
+        self.scan_placeholder.hide()
+        v.addWidget(self.scan_placeholder)
+
         self.folder_card = Card("文件夹", "按大小排序 · 点击进入 · 右键更多操作")
         self.folder_list = SizeList("folder")
         self.folder_list.activated.connect(self._folder_activated)
@@ -778,6 +790,14 @@ class StoragePage(FeaturePage):
         # 扫描条只在结果视图里存在，离开结果视图就收起
         if hasattr(self, "scan_inline"):
             self.scan_inline.setVisible(name == "result" and self._scan_job is not None)
+        if hasattr(self, "scan_placeholder"):
+            first_scan = name == "result" and self._scan_job is not None and self._result is None
+            self.scan_placeholder.setVisible(first_scan)
+            if hasattr(self, "nav_card"):
+                # 首次扫描时还没有任何结果，导航与统计先让位给占位条
+                self.nav_card.setVisible(not first_scan)
+            self.folder_card.setVisible(not first_scan)
+            self.file_card.setVisible(not first_scan)
         if name == "start":
             if self._drives_loaded_at and time.monotonic() - self._drives_loaded_at > 20:
                 self._load_drives()
@@ -864,9 +884,16 @@ class StoragePage(FeaturePage):
             self.inline_stats.setText("准备中…")
             self.inline_bar.setVisible(bool(expect))
             self.inline_bar.setValue(0)
-            self._show_view("result")
         else:
-            self._show_view("scan")
+            # 首次扫描：同样停在结果视图，只显示占位与进度，可随时点「新的扫描」离开
+            self.inline_title.setText("正在扫描")
+            self.inline_path.setText(path)
+            self.inline_stats.setText("准备中…")
+            self.inline_bar.setVisible(bool(expect))
+            self.inline_bar.setValue(0)
+            self.ph_title.setText("正在扫描")
+            self.ph_label.setText(f"{path}\n完成后这里会显示各文件夹的占用")
+        self._show_view("result")
         self._update_progress()
         self._set_animating(True)
         self.run(lambda: scan(path, state), self._scan_done, on_error=self._scan_failed)
