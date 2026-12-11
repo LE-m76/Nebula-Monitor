@@ -793,9 +793,7 @@ class StoragePage(FeaturePage):
         if hasattr(self, "scan_placeholder"):
             first_scan = name == "result" and self._scan_job is not None and self._result is None
             self.scan_placeholder.setVisible(first_scan)
-            if hasattr(self, "nav_card"):
-                # 首次扫描时还没有任何结果，导航与统计先让位给占位条
-                self.nav_card.setVisible(not first_scan)
+            # 导航条始终保留：扫描中也能用「上一级 / 后退」退回磁盘与文件夹选择
             self.folder_card.setVisible(not first_scan)
             self.file_card.setVisible(not first_scan)
         if name == "start":
@@ -843,6 +841,24 @@ class StoragePage(FeaturePage):
 
     def _drives_failed(self, msg: str) -> None:
         self.drive_hint.setText(f"读取分区失败：{msg}")
+
+    def _show_scan_nav(self, path: str) -> None:
+        """首次扫描期间：导航条显示扫描目标，上一级/后退退到磁盘与文件夹选择。"""
+        self._crumb_lock = True
+        for item in self.crumbs.items:
+            item.hide()
+        self.crumbs.clear()
+        self.crumbs.addItem("0", path.rstrip("\\") if path.endswith("\\") and len(path) > 3 else path)
+        self._crumb_lock = False
+        self.sum_size.set_value("—", "")
+        self.sum_files.set("—")
+        self.sum_dirs.set("—")
+        self.sum_share.set("—", "%")
+        self.sum_meta.setText("正在统计目录占用…")
+        self.partial_pill.hide()
+        self.back_btn.setEnabled(True)
+        self.up_btn.setEnabled(True)
+        self.open_btn.setEnabled(False)   # 还没有当前目录可打开
 
     # ------------------------------------------------------------ 扫描
     def choose(self) -> None:
@@ -893,6 +909,7 @@ class StoragePage(FeaturePage):
             self.inline_bar.setValue(0)
             self.ph_title.setText("正在扫描")
             self.ph_label.setText(f"{path}\n完成后这里会显示各文件夹的占用")
+            self._show_scan_nav(path)
         self._show_view("result")
         self._update_progress()
         self._set_animating(True)
@@ -992,13 +1009,19 @@ class StoragePage(FeaturePage):
     def go_back(self) -> None:
         while self._history:
             node = self._history.pop()
-            if node.ancestors()[0] is self._result.root:
+            if self._result is not None and node.ancestors()[0] is self._result.root:
                 self.navigate(node, push=False)
                 return
+        # 没有可后退的历史（或还没出结果）：退回磁盘与文件夹选择
+        if self._current is None or self._current.parent is None:
+            self._show_view("start")
 
     def go_up(self) -> None:
         if self._current is not None and self._current.parent is not None:
             self.navigate(self._current.parent)
+            return
+        # 已经在扫描根目录：退到磁盘与文件夹选择，扫描继续在后台进行
+        self._show_view("start")
 
     def _crumb_clicked(self, index: int) -> None:
         if self._current is None or getattr(self, "_crumb_lock", False):
@@ -1043,8 +1066,10 @@ class StoragePage(FeaturePage):
             self.crumbs.addItem(str(i), text.rstrip("\\") if i == 0 and len(text) > 3 else text)
         self.crumbs.setCurrentIndex(len(chain) - 1)
         self._crumb_lock = False
-        self.back_btn.setEnabled(bool(self._history))
-        self.up_btn.setEnabled(node.parent is not None)
+        self.back_btn.setEnabled(bool(self._history) or node.parent is None)
+        self.up_btn.setEnabled(True)   # 根目录时点击回到磁盘与文件夹选择
+        self.open_btn.setEnabled(True)
+        self.up_btn.setToolTip("返回上一级" if node.parent is not None else "返回磁盘与文件夹选择")
 
         v, u = split_bytes(node.size)
         self.sum_size.set_value(v, u)
