@@ -65,6 +65,8 @@ def main() -> int:
     from ui.main_window import MainWindow, resource_path, apply_theme_mode
 
     app.setWindowIcon(QIcon(resource_path(os.path.join("assets", "app.ico"))))
+    from PySide6.QtGui import QPixmapCache
+    QPixmapCache.setCacheLimit(512)          # 位图缓存上限 512 KB，常驻内存更可控
     font = QFont("Microsoft YaHei UI")
     font.setPointSizeF(9.5)
     app.setFont(font)

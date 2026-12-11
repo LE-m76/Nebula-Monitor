@@ -460,10 +460,12 @@ class ProcessPage(BasePage):
             return sorted(rows, key=lambda r: (r.name.lower(), r.pid))
         return sorted(rows, key=lambda r: -r.memory_bytes)
 
+    ICON_CACHE_LIMIT = 160
+
     def _icon_for(self, path: str) -> QIcon:
         if not path:
             return self._fallback_icon
-        icon = self._icon_cache.get(path)
+        icon = self._icon_cache.pop(path, None)
         if icon is None:
             try:
                 icon = self._icon_provider.icon(QFileInfo(path))
@@ -471,7 +473,10 @@ class ProcessPage(BasePage):
                 icon = QIcon()
             if icon.isNull():
                 icon = self._fallback_icon
-            self._icon_cache[path] = icon
+        self._icon_cache[path] = icon          # 重新插入到末尾，形成 LRU 顺序
+        if len(self._icon_cache) > self.ICON_CACHE_LIMIT:
+            for key in list(self._icon_cache)[: len(self._icon_cache) - self.ICON_CACHE_LIMIT]:
+                del self._icon_cache[key]
         return icon
 
     def _populate(self) -> None:

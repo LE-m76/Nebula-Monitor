@@ -5,8 +5,8 @@ import os
 import sys
 import time
 
-from PySide6.QtCore import Qt, QTimer, QEvent, QRect, QSize
-from PySide6.QtGui import QAction, QIcon, QColor
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QSize, Qt, QTimer
+from PySide6.QtGui import QAction, QCursor, QIcon, QColor
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QSystemTrayIcon, QApplication,
 )
@@ -52,6 +52,17 @@ PAGES = [
 def apply_theme_mode(mode: str) -> None:
     setTheme({"light": Theme.LIGHT, "dark": Theme.DARK}.get(mode, Theme.AUTO),
              save=False, lazy=True)
+
+
+class _NoTipFilter(QObject):
+    """吞掉导航按钮的悬停提示：折叠导航的气泡会在切页时留下残影。"""
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.ToolTip:
+            from PySide6.QtWidgets import QToolTip
+            QToolTip.hideText()
+            return True
+        return False
 
 
 class LazyPage(QWidget):
@@ -183,6 +194,10 @@ class MainWindow(FluentWindow):
             position=NavigationItemPosition.BOTTOM,
         )
         self.navigationInterface.setExpandWidth(200)
+        self._no_tip = _NoTipFilter(self)
+        for w in self.navigationInterface.findChildren(QWidget):
+            w.setToolTip("")
+            w.installEventFilter(self._no_tip)
         self.stackedWidget.currentChanged.connect(self._on_page_changed)
 
         self._build_titlebar_tools()
@@ -197,6 +212,15 @@ class MainWindow(FluentWindow):
         self._gc_timer.setInterval(60_000)
         self._gc_timer.timeout.connect(self._release_idle_pages)
         self._gc_timer.start()
+
+        # 空闲（鼠标 15 秒没动）时把工作集交还系统，内存回落且不影响操作手感
+        self._idle_pos = QCursor.pos()
+        self._idle_ticks = 0
+        self._idle_trimmed = False
+        self._idle_timer = QTimer(self)
+        self._idle_timer.setInterval(4000)
+        self._idle_timer.timeout.connect(self._check_idle)
+        self._idle_timer.start()
 
         self.tray = None
         self._init_tray()
@@ -281,6 +305,11 @@ class MainWindow(FluentWindow):
             self.cfg.last_page = idx
             self.cfg.last_route = PAGES[idx][0]
             self.cfg.save()
+        # 切换页面时立刻收起悬停气泡，避免它在屏幕上闪一下
+        from PySide6.QtWidgets import QToolTip
+        QToolTip.hideText()
+        # 切走 2 秒后回收一次闲置页面，把不用的界面还给系统
+        QTimer.singleShot(2000, self._release_idle_pages)
 
     def page(self, name: str):
         for lp in self.lazy:
@@ -329,8 +358,23 @@ class MainWindow(FluentWindow):
         self.goto(name)
 
     # ================================================================ 资源回收
-    PAGE_IDLE_SECONDS = 300        # 窗口可见时：超过 5 分钟未打开的页面被回收
+    PAGE_IDLE_SECONDS = 90         # 窗口可见时：超过 90 秒未打开的页面被回收
     HIDDEN_RELEASE_SECONDS = 45    # 窗口隐藏到托盘 45 秒后：回收概览以外的全部页面
+
+    def _check_idle(self) -> None:
+        """鼠标静止约 15 秒才归还工作集，避免操作过程中反复换页导致卡顿。"""
+        pos = QCursor.pos()
+        if pos != self._idle_pos:
+            self._idle_pos = pos
+            self._idle_ticks = 0
+            self._idle_trimmed = False
+            return
+        if self._idle_trimmed:
+            return
+        self._idle_ticks += 1
+        if self._idle_ticks >= 2:          # 鼠标静止约 8 秒
+            self._idle_trimmed = True
+            self._trim_memory()
 
     def _release_idle_pages(self) -> None:
         now = time.monotonic()
