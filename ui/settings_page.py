@@ -543,11 +543,7 @@ class SettingsPage(BasePage):
                                     os.path.normpath(config.CONFIG_PATH), open_btn, g))
 
         update_btn = PushButton("检查更新",g)
-        def show_updates():
-            host = self.window()
-            host.goto('tools')
-            host.page('tools').selector.setCurrentIndex(11)
-        update_btn.clicked.connect(show_updates)
+        update_btn.clicked.connect(self.show_update_dialog)
         g.addSettingCard(ButtonCard(FIF.INFO,"版本更新","查看 GitHub 最新正式版本与更新说明",update_btn,g))
 
         reset_btn = PushButton(FIF.CANCEL, "恢复默认", g)
@@ -555,6 +551,14 @@ class SettingsPage(BasePage):
         g.addSettingCard(ButtonCard(FIF.SYNC, "恢复默认设置",
                                     "将全部选项还原为初始值（不改变开机自启状态）",
                                     reset_btn, g))
+
+    def show_update_dialog(self):
+        from ui.update_dialog import UpdateDialog
+        dialog = UpdateDialog(self.window())
+        dialog.exec()
+        if dialog.install_started:
+            self.window()._quit()
+        dialog.deleteLater()
 
     # ------------------------------------------------------------ 读取
     def load_values(self) -> None:

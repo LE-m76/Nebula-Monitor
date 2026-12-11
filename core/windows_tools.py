@@ -18,9 +18,7 @@ def powershell(script, timeout=35):
     return result.stdout.decode("utf-8-sig", errors="replace").strip()
 
 
-def bluetooth_devices():
-    # AEP enumerates both classic and LE devices and reports actual connection state.
-    script = r'''
+_BT_SCRIPT = r'''
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
@@ -28,36 +26,180 @@ $null = [Windows.Devices.Enumeration.DeviceInformation,Windows.Devices.Enumerati
 $null = [Windows.Devices.Enumeration.DeviceInformationKind,Windows.Devices.Enumeration,ContentType=WindowsRuntime]
 $asTask = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.IsGenericMethod -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' } | Select-Object -First 1
 $selector = '(System.Devices.Aep.ProtocolId:="{e0cbf06c-cd8b-4647-bb8a-263b43f0f974}" OR System.Devices.Aep.ProtocolId:="{bb7bb05e-5972-42b5-94fc-76eaa7084d49}") AND System.Devices.Aep.IsConnected:=System.StructuredQueryType.Boolean#True'
-$props = [string[]]@('System.Devices.Aep.IsConnected','System.Devices.Aep.DeviceAddress','System.Devices.Aep.ContainerId')
+$props = [string[]]@('System.Devices.Aep.IsConnected','System.Devices.Aep.IsPaired','System.Devices.Aep.DeviceAddress','System.Devices.Aep.ContainerId','System.Devices.Aep.Manufacturer','System.Devices.Aep.ModelName','System.Devices.Aep.Bluetooth.Cod.Major','System.Devices.Aep.Bluetooth.Cod.Minor','System.Devices.Aep.Bluetooth.Le.Appearance')
 $op = [Windows.Devices.Enumeration.DeviceInformation]::FindAllAsync($selector,$props,[Windows.Devices.Enumeration.DeviceInformationKind]::AssociationEndpoint)
 $task = $asTask.MakeGenericMethod([Windows.Devices.Enumeration.DeviceInformationCollection,Windows.Devices.Enumeration,ContentType=WindowsRuntime]).Invoke($null,@($op))
 if (-not $task.Wait(40000)) { throw '蓝牙设备查询超时，请检查蓝牙开关后重试' }
-$battery = @{}
-Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match '^BTH' } | ForEach-Object {
-    $p = Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName '{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2' -ErrorAction SilentlyContinue
-    if ($null -ne $p.Data -and [int]$p.Data -ge 0 -and [int]$p.Data -le 100) {
-        $cid = (Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName 'DEVPKEY_Device_ContainerId' -ErrorAction SilentlyContinue).Data
-        if ($cid) { $battery[$cid.ToString().ToLower()] = [int]$p.Data }
+# PowerShell 会把 WinRT 属性字典展开成键值对，不能直接按键索引，先转成哈希表
+$rows = @($task.Result | ForEach-Object {
+    $p = @{}
+    foreach ($kv in $_.Properties) { $p[$kv.Key] = $kv.Value }
+    [PSCustomObject]@{
+        name = $_.Name; device_id = $_.Id; le = [bool]($_.Id -like 'BluetoothLE#*')
+        address = [string]$p['System.Devices.Aep.DeviceAddress']
+        container = ([string]$p['System.Devices.Aep.ContainerId']).Trim('{}').ToLower()
+        paired = [bool]$p['System.Devices.Aep.IsPaired']
+        manufacturer = [string]$p['System.Devices.Aep.Manufacturer']
+        model = [string]$p['System.Devices.Aep.ModelName']
+        cod_major = $p['System.Devices.Aep.Bluetooth.Cod.Major']
+        cod_minor = $p['System.Devices.Aep.Bluetooth.Cod.Minor']
+        appearance = $p['System.Devices.Aep.Bluetooth.Le.Appearance']
+        battery = $null; hints = @()
+    }
+})
+$wanted = @{}
+foreach ($r in $rows) { if ($r.container) { $wanted[$r.container] = $true } }
+if ($wanted.Count) {
+    # 一次批量读取：容器 ID 用于把电量与设备类别（键盘 / 鼠标 / 音频端点）归到同一台设备
+    $devs = @(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match '^(BTH|HID\\)' -or $_.Class -in @('Keyboard','Mouse','AudioEndpoint','MEDIA') })
+    if ($devs.Count) {
+        $byId = @{}; foreach ($d in $devs) { $byId[$d.InstanceId] = $d }
+        $cont = @{}; $bat = @{}
+        Get-PnpDeviceProperty -InstanceId @($devs.InstanceId) -KeyName @('DEVPKEY_Device_ContainerId','{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2') -ErrorAction SilentlyContinue | ForEach-Object {
+            if ($null -eq $_.Data) { return }
+            if ($_.KeyName -eq 'DEVPKEY_Device_ContainerId') { $cont[$_.InstanceId] = ([string]$_.Data).Trim('{}').ToLower() }
+            else { $bat[$_.InstanceId] = [int]$_.Data }
+        }
+        $levels = @{}; $hints = @{}
+        foreach ($id in $cont.Keys) {
+            $c = $cont[$id]
+            if (-not $wanted.ContainsKey($c)) { continue }
+            if ($bat.ContainsKey($id) -and $bat[$id] -ge 0 -and $bat[$id] -le 100) { $levels[$c] = $bat[$id] }
+            if (-not $hints.ContainsKey($c)) { $hints[$c] = @() }
+            $hints[$c] += ([string]$byId[$id].Class + '|' + [string]$byId[$id].FriendlyName)
+        }
+        foreach ($r in $rows) {
+            if ($levels.ContainsKey($r.container)) { $r.battery = $levels[$r.container] }
+            if ($hints.ContainsKey($r.container)) { $r.hints = @($hints[$r.container]) }
+        }
     }
 }
-$rows = @($task.Result | ForEach-Object {
-    $cid = [string]$_.Properties['System.Devices.Aep.ContainerId']
-    $level = $null
-    if ($battery.ContainsKey($cid.ToLower())) { $level = $battery[$cid.ToLower()] }
-    $transport = if ($_.Id -like 'BluetoothLE#*') { '蓝牙 LE' } else { '经典蓝牙' }
-    [PSCustomObject]@{name=$_.Name;transport=$transport;address=[string]$_.Properties['System.Devices.Aep.DeviceAddress'];battery=$level;connected=$true}
-})
-ConvertTo-Json -InputObject $rows -Compress
+ConvertTo-Json -InputObject $rows -Compress -Depth 4
 '''
-    raw = powershell(script, timeout=75)
+
+# 名称关键字 → 设备类别（按顺序匹配，越具体越靠前）
+_BT_NAME_HINTS = (
+    ("gamepad", ("controller", "gamepad", "joystick", "joy-con", "dualsense", "dualshock", "xbox", "手柄", "8bitdo")),
+    ("keyboard", ("keyboard", "键盘", "mx keys", "k380", "k780")),
+    ("mouse", ("mouse", "鼠标", "mx master", "mx anywhere", "trackpad", "trackball")),
+    ("speaker", ("speaker", "soundbar", "音箱", "音响", "boombox", "soundlink", "jbl flip", "jbl charge", "jbl go")),
+    ("headset", ("buds", "airpods", "earbud", "headphone", "headset", "耳机", "耳麦", "freebuds", "wh-", "wf-",
+                 "beats", "pods", "soundcore life", "jabra")),
+    ("phone", ("phone", "iphone", "galaxy", "pixel", "手机", "redmi", "xiaomi", "huawei", "honor", "oppo", "vivo", "oneplus")),
+)
+
+
+def _bt_category(row):
+    """推断设备类别：headset / speaker / keyboard / mouse / gamepad / phone / other。"""
+    name = (row.get("name") or "").casefold()
+    for kind in ("gamepad",):
+        if any(k in name for k in dict(_BT_NAME_HINTS)[kind]):
+            return kind
+    try:
+        major, minor = int(row.get("cod_major") or 0), int(row.get("cod_minor") or 0)
+    except (TypeError, ValueError):
+        major = minor = 0
+    if major == 2:
+        return "phone"
+    if major == 4:
+        return "speaker" if minor in (5, 7, 8, 10) else "headset"
+    if major == 5:
+        if minor & 0x0F in (1, 2):
+            return "gamepad"
+        if minor & 0x30 == 0x20:
+            return "mouse"
+        if minor & 0x30:
+            return "keyboard"
+    try:
+        appearance = int(row.get("appearance") or 0)
+    except (TypeError, ValueError):
+        appearance = 0
+    cat = appearance >> 6
+    if appearance in (961,):
+        return "keyboard"
+    if appearance in (962, 963) or cat == 0x0F and appearance & 0x3F == 2:
+        return "mouse"
+    if appearance in (964, 965):
+        return "gamepad"
+    if cat == 0x01:
+        return "phone"
+    if cat == 0x21:
+        return "speaker"
+    if cat in (0x25, 0x0D):
+        return "headset"
+    classes = [h.split("|", 1) for h in row.get("hints") or []]
+    kinds = {c.casefold() for c, *_ in classes}
+    if "keyboard" in kinds and "mouse" not in kinds:
+        return "keyboard"
+    if "mouse" in kinds and "keyboard" not in kinds:
+        return "mouse"
+    audio = " ".join(n for c, *n in classes if c.casefold() == "audioendpoint" for n in n).casefold()
+    if any(k in audio for k in ("耳机", "headphone", "headset", "耳麦", "hands-free")):
+        return "headset"
+    if any(k in audio for k in ("扬声器", "speaker")):
+        return "speaker"
+    for kind, words in _BT_NAME_HINTS:
+        if any(k in name for k in words):
+            return kind
+    if audio:
+        return "headset"
+    if "keyboard" in kinds:
+        return "keyboard"
+    return "other"
+
+
+def bluetooth_devices():
+    """枚举当前已连接的蓝牙设备（经典 + LE）。
+
+    返回按名称排序的字典列表：name, device_id, transport（经典蓝牙 / 低功耗 LE）,
+    transports, le, address（大写）, battery（0–100 或 None）, connected, paired,
+    manufacturer, model, category（headset / speaker / keyboard / mouse / gamepad /
+    phone / other）。同一地址的多个端点会合并为一台设备。
+    """
+    raw = powershell(_BT_SCRIPT, timeout=75)
     rows = json.loads(raw or "[]")
-    seen, result = set(), []
+    if isinstance(rows, dict):
+        rows = [rows]
+    devices = {}
     for row in rows:
-        key = row["address"] or row["name"]
-        if key not in seen:
-            seen.add(key)
-            result.append(row)
-    return result
+        row["address"] = (row.get("address") or "").upper()
+        row["transports"] = ["低功耗 LE" if row.get("le") else "经典蓝牙"]
+        key = row["address"] or row.get("container") or row.get("device_id") or row.get("name")
+        previous = devices.setdefault(key, row)
+        if previous is row:
+            continue
+        for field in ("battery", "manufacturer", "model", "name", "cod_major", "cod_minor", "appearance"):
+            if previous.get(field) in (None, "", 0) and row.get(field) not in (None, "", 0):
+                previous[field] = row[field]
+        previous["hints"] = list(previous.get("hints") or []) + list(row.get("hints") or [])
+        for t in row["transports"]:
+            if t not in previous["transports"]:
+                previous["transports"].append(t)
+    result = []
+    for row in devices.values():
+        row["connected"] = True
+        row["transport"] = row["transports"][0] if len(row["transports"]) == 1 else "经典 + LE"
+        row["category"] = _bt_category(row)
+        result.append(row)
+    return sorted(result, key=lambda r: (r.get("name") or "").casefold())
+
+
+def bluetooth_radio_state():
+    """蓝牙无线电状态：on / off / disabled / none（无蓝牙适配器）/ unknown。"""
+    script = r'''
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$null = [Windows.Devices.Radios.Radio,Windows.System.Devices,ContentType=WindowsRuntime]
+$asTask = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.IsGenericMethod -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' } | Select-Object -First 1
+$task = $asTask.MakeGenericMethod([System.Collections.Generic.IReadOnlyList[Windows.Devices.Radios.Radio]]).Invoke($null,@([Windows.Devices.Radios.Radio]::GetRadiosAsync()))
+if (-not $task.Wait(10000)) { 'unknown'; return }
+$bt = @($task.Result | Where-Object { [string]$_.Kind -eq 'Bluetooth' })
+if (-not $bt.Count) { 'none' } elseif (@($bt | Where-Object { [string]$_.State -eq 'On' }).Count) { 'on' } else { ([string]$bt[0].State).ToLower() }
+'''
+    try:
+        state = powershell(script, timeout=20).strip().lower()
+    except Exception:  # noqa: BLE001
+        return "unknown"
+    return state if state in ("on", "off", "disabled", "none") else "unknown"
 
 
 def startup_entries():
@@ -135,7 +277,8 @@ def file_owners(path):
             count.value = needed.value
             rc = dll.RmGetList(handle,ctypes.byref(needed),ctypes.byref(count),items,ctypes.byref(reason))
             if rc == 0:
-                return [[str(i.process.pid),i.name,i.service or '—'] for i in items[:count.value]]
+                kinds = {1:'窗口程序',2:'后台程序',3:'系统服务',4:'资源管理器',5:'控制台程序',1000:'关键系统进程'}
+                return [[str(i.process.pid),i.name,i.service or '—',kinds.get(i.type,'其他')] for i in items[:count.value]]
             if rc != 234:
                 raise ctypes.WinError(rc)
         raise RuntimeError("占用进程变化过快，请重试")

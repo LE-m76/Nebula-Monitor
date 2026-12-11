@@ -1,13 +1,20 @@
 """Windows 优化与系统级操作：DNS 刷新、电源计划、开机自启、一键优化流水线。
 
-约束：只做可逆、非破坏性操作；不写系统策略、不禁用服务、不改动安全设置。
+约束：一键优化只做可逆、非破坏性操作；不写系统策略、不禁用服务、不改动安全设置。
 开机自启仅写 HKCU\\...\\Run 单个值，可随时关闭。
+（Windows 自动更新策略是独立的、需用户确认的系统级开关，见 ``core.update_policy``。）
+
+本模块还提供优化页「系统健康」所需的只读探测：临时文件体积、启动项数量、
+上次优化记录，以及据此估算的健康分。这些函数可能读注册表或遍历目录，
+应在后台线程调用。
 """
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
+import time
 from typing import Callable
 
 from core import config, disk_cleaner, memory_cleaner
@@ -114,8 +121,83 @@ def set_autostart(enabled: bool) -> bool:
         return False
 
 
-# ---- 一键优化 ----
+# ---- 健康探测（只读，后台线程调用） ----
 _TEMP_KEYS = ("user_temp", "windows_temp", "thumbnails")
+_LAST_RUN_FILE = "optimize_last.json"
+
+
+def temp_size() -> int:
+    """一键优化「清理临时文件」可处理的体积（只读扫描）。"""
+    return sum(max(t.size_bytes, 0) for t in disk_cleaner.scan(keys=_TEMP_KEYS))
+
+
+def startup_counts() -> tuple[int, int]:
+    """返回 (已启用, 总数) 的注册表 Run 启动项数量；读取失败返回 (-1, -1)。"""
+    try:
+        from core.windows_tools import startup_entries
+
+        rows = startup_entries()
+    except Exception:  # noqa: BLE001
+        return -1, -1
+    return sum(1 for r in rows if not r.get("disabled")), len(rows)
+
+
+def _last_run_path() -> str:
+    return os.path.join(config._config_dir(), _LAST_RUN_FILE)  # noqa: SLF001
+
+
+def last_run() -> dict | None:
+    """上次一键优化的摘要：time / ok / total / freed_bytes / seconds。"""
+    try:
+        with open(_last_run_path(), encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) and "time" in data else None
+    except (OSError, ValueError):
+        return None
+
+
+def _save_last_run(summary: dict) -> None:
+    try:
+        with open(_last_run_path(), "w", encoding="utf-8") as f:
+            json.dump(summary, f, ensure_ascii=False)
+    except OSError:
+        pass
+
+
+def health_score(mem_percent: float | None, disk_free_percent: float | None,
+                 temp_bytes: int | None, startup_enabled: int | None) -> tuple[int, list[str]]:
+    """粗略的系统健康分（0–100）与扣分原因；缺失的指标不扣分。"""
+    score = 100.0
+    reasons: list[str] = []
+    if mem_percent is not None:
+        if mem_percent >= 60:
+            score -= min(40.0, (mem_percent - 60) * 1.0 + 5)
+            reasons.append("内存占用过高" if mem_percent >= 85 else "内存占用偏高")
+    if disk_free_percent is not None:
+        if disk_free_percent < 10:
+            score -= 30
+            reasons.append("系统盘空间不足")
+        elif disk_free_percent < 20:
+            score -= 15
+            reasons.append("系统盘空间偏少")
+    if temp_bytes is not None:
+        if temp_bytes >= 2 * 1024 ** 3:
+            score -= 15
+            reasons.append("临时文件较多")
+        elif temp_bytes >= 500 * 1024 ** 2:
+            score -= 8
+            reasons.append("可清理临时文件")
+    if startup_enabled is not None and startup_enabled >= 0:
+        if startup_enabled > 12:
+            score -= 10
+            reasons.append("启动项过多")
+        elif startup_enabled > 8:
+            score -= 5
+            reasons.append("启动项偏多")
+    return max(0, min(100, round(score))), reasons
+
+
+# ---- 一键优化 ----
 
 
 def run_optimization(
@@ -131,6 +213,7 @@ def run_optimization(
     state 为 running / done / failed，detail 为简短结果文字（可为空）。
     """
     cfg = cfg or config.get_settings()
+    t0 = time.monotonic()
     say = log or (lambda _s: None)
     mark = step or (lambda _k, _s, _d="": None)
     report: list[dict] = []
@@ -195,5 +278,7 @@ def run_optimization(
 
     ok_count = sum(1 for r in report if r["ok"])
     say(f"完成：{ok_count}/{len(report)} 项成功，累计释放 {fmt_bytes(freed_total)}")
-    return {"freed_bytes": freed_total, "steps": report, "ok": ok_count,
-            "total": len(report)}
+    summary = {"time": time.time(), "ok": ok_count, "total": len(report),
+               "freed_bytes": freed_total, "seconds": round(time.monotonic() - t0, 1)}
+    _save_last_run(summary)
+    return {**summary, "steps": report}

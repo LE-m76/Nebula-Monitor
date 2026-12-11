@@ -118,6 +118,76 @@ class Features(unittest.TestCase):
         finally:
             child.communicate('\n',timeout=5)
 
+    def test_update_stages_only_verified_release_asset(self):
+        import hashlib
+        from io import BytesIO
+        import shutil
+        from zipfile import ZipFile
+        from core import updates
+
+        package = BytesIO()
+        with ZipFile(package, "w") as archive:
+            archive.writestr("Nebula-Monitor-2.4.0.exe", b"MZ test")
+            archive.writestr("../outside.txt", b"ignored")
+        content = package.getvalue()
+        metadata = {
+            "name": "Nebula-Monitor-2.4.0-windows-x64.zip",
+            "state": "uploaded",
+            "digest": "sha256:" + hashlib.sha256(content).hexdigest(),
+            "browser_download_url": updates.RELEASE_ROOT + "download/v2.4.0/Nebula-Monitor-2.4.0-windows-x64.zip",
+            "size": len(content),
+        }
+
+        class Response(BytesIO):
+            def geturl(self):
+                return "https://release-assets.githubusercontent.com/example"
+
+        asset = updates.choose_asset("v2.4.0", [metadata])
+        with patch("core.updates.tempfile.mkdtemp", wraps=tempfile.mkdtemp) as temp:
+            def open_fixture(_, **kwargs):
+                return Response(content)
+            target = updates.stage_update(asset, opener=open_fixture)
+            try:
+                self.assertEqual(b"MZ test", target.read_bytes())
+                self.assertEqual([target], list(target.parent.iterdir()))
+            finally:
+                shutil.rmtree(target.parent)
+            with self.assertRaisesRegex(RuntimeError, "SHA-256"):
+                updates.stage_update({**asset, "sha256": "0"*64}, opener=open_fixture)
+            self.assertEqual(temp.call_count, 2)
+
+    def test_update_policy_restores_previous_value(self):
+        import uuid
+        import winreg
+        from core import update_policy
+
+        key_name = r"Software\NebulaMonitorTests" + chr(92) + uuid.uuid4().hex
+        real_open = winreg.OpenKey
+        real_create = winreg.CreateKeyEx
+        flags = winreg.KEY_READ | winreg.KEY_WRITE | winreg.KEY_WOW64_64KEY
+        try:
+            with patch("core.update_policy.winreg.OpenKey",
+                       side_effect=lambda hive, path, reserved, access: real_open(winreg.HKEY_CURRENT_USER, key_name, reserved, access)), \
+                 patch("core.update_policy.winreg.CreateKeyEx",
+                       side_effect=lambda hive, path, reserved, access: real_create(winreg.HKEY_CURRENT_USER, key_name, reserved, access)):
+                self.assertEqual(update_policy.update_policy_state(), (False, False))
+                self.assertEqual(update_policy.set_automatic_updates_blocked(True), (True, True))
+                self.assertEqual(update_policy.set_automatic_updates_blocked(False), (False, False))
+                with real_open(winreg.HKEY_CURRENT_USER, key_name, 0, flags) as key:
+                    with self.assertRaises(FileNotFoundError):
+                        winreg.QueryValueEx(key, update_policy.POLICY_VALUE)
+                    winreg.SetValueEx(key, update_policy.POLICY_VALUE, 0, winreg.REG_DWORD, 0)
+                update_policy.set_automatic_updates_blocked(True)
+                update_policy.set_automatic_updates_blocked(False)
+                with real_open(winreg.HKEY_CURRENT_USER, key_name, 0, flags) as key:
+                    self.assertEqual(winreg.QueryValueEx(key, update_policy.POLICY_VALUE), (0, winreg.REG_DWORD))
+                    winreg.SetValueEx(key, update_policy.POLICY_VALUE, 0, winreg.REG_DWORD, 1)
+                self.assertEqual(update_policy.update_policy_state(), (True, False))
+                with self.assertRaises(RuntimeError):
+                    update_policy.set_automatic_updates_blocked(False)
+        finally:
+            winreg.DeleteKeyEx(winreg.HKEY_CURRENT_USER, key_name, winreg.KEY_WOW64_64KEY)
+
     def test_startup_toggle_round_trip_isolated_key(self):
         import winreg
         import uuid

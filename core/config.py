@@ -71,9 +71,15 @@ class Settings:
     convert_recursive: bool = True
     convert_keep_exif: bool = False
     recent_colors: list[str] = field(default_factory=list)
+    recent_tools: list[str] = field(default_factory=list)
     # 状态记忆
     last_page: int = 0
     last_route: str = ""
+    # 性能浮窗
+    floating_layout: str = "compact"      # compact / detail
+    floating_opacity: int = 90
+    floating_locked: bool = False
+    floating_pos: list = field(default_factory=list)
 
     def save(self) -> None:
         try:
@@ -92,6 +98,11 @@ class Settings:
         self.last_page = max(0, min(10, int(self.last_page)))
         self.alert_duration = max(0,min(300,int(self.alert_duration)))
         self.alert_cooldown = max(30,min(3600,int(self.alert_cooldown)))
+        if self.floating_layout not in ("compact", "detail"):
+            self.floating_layout = "compact"
+        self.floating_opacity = max(40, min(100, int(self.floating_opacity)))
+        if not (isinstance(self.floating_pos, list) and len(self.floating_pos) == 2):
+            self.floating_pos = []
         if self.theme_mode not in ("auto", "light", "dark"):
             self.theme_mode = "auto"
         for name in ("alert_cpu", "alert_mem", "alert_disk"):

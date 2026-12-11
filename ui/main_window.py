@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (
 )
 from qfluentwidgets import (
     FluentWindow, NavigationItemPosition, FluentIcon as FIF, RoundMenu, Action,
-    TransparentToolButton, PillPushButton, CaptionLabel, setTheme, Theme,
+    TransparentToolButton, PillPushButton, PushButton, CaptionLabel, setTheme, Theme,
     setThemeColor, qconfig, isDarkTheme, ToolTipFilter, ToolTipPosition,
     SystemThemeListener,
 )
@@ -77,8 +77,51 @@ class LazyPage(QWidget):
         return self.page
 
     def showEvent(self, event) -> None:
+        self.last_seen = time.monotonic()
         self.ensure()
         super().showEvent(event)
+
+    def hideEvent(self, event) -> None:
+        self.last_seen = time.monotonic()
+        super().hideEvent(event)
+
+    def busy(self) -> bool:
+        """页面是否有后台任务或需要常驻的状态（计时、保持唤醒、快捷键等）。"""
+        page = self.page
+        if page is None:
+            return False
+        hook = getattr(page, "can_release", None)
+        if callable(hook):
+            try:
+                if not hook():
+                    return True
+            except Exception:
+                return True
+        from PySide6.QtCore import QThread
+        for w in [page, *page.findChildren(QWidget)]:
+            for name in ("_tasks", "_workers", "_detail_workers"):
+                if any(isinstance(t, QThread) and t.isRunning() for t in getattr(w, name, []) or []):
+                    return True
+            t = getattr(w, "_worker", None)
+            if isinstance(t, QThread) and t.isRunning():
+                return True
+        return any(t.isRunning() for t in page.findChildren(QThread))
+
+    def release(self) -> bool:
+        """销毁闲置页面以回收内存；下次显示时会重新创建。"""
+        if self.page is None or self.isVisible() or self.busy():
+            return False
+        page, self.page = self.page, None
+        if hasattr(page, "shutdown"):
+            try:
+                page.shutdown()
+            except Exception:
+                pass
+        self.layout().removeWidget(page)
+        page.hide()
+        page.setParent(None)
+        page.deleteLater()
+        return True
 
 
 class LiveChip(QWidget):
@@ -124,6 +167,7 @@ class MainWindow(FluentWindow):
         self.setWindowIcon(QIcon(resource_path(os.path.join("assets", "app.ico"))))
         # ---- 页面 ----
         self.lazy: list[LazyPage] = []
+        self._hidden_since: float | None = None
         for i, (name, icon, text, target) in enumerate(PAGES):
             lp = LazyPage(name, target, on_created=self._on_page_created)
             self.lazy.append(lp)
@@ -147,6 +191,12 @@ class MainWindow(FluentWindow):
         self.poller = StatsPoller(interval_ms=self.cfg.refresh_ms)
         self.poller.stats_ready.connect(self._on_stats)
         self.poller.start()
+
+        # 每分钟回收一次长时间未访问的页面
+        self._gc_timer = QTimer(self)
+        self._gc_timer.setInterval(60_000)
+        self._gc_timer.timeout.connect(self._release_idle_pages)
+        self._gc_timer.start()
 
         self.tray = None
         self._init_tray()
@@ -197,10 +247,10 @@ class MainWindow(FluentWindow):
         self.pause_btn.clicked.connect(self._toggle_pause)
         lay.addWidget(self.pause_btn)
 
-        floating_btn = TransparentToolButton(FIF.PIN)
-        floating_btn.setToolTip("显示 / 隐藏性能悬浮窗")
-        floating_btn.clicked.connect(self.toggle_floating)
-        lay.addWidget(floating_btn)
+        self.floating_btn = PushButton(FIF.PIN, "性能浮窗")
+        self.floating_btn.setToolTip("在桌面显示 CPU、内存和实时网速")
+        self.floating_btn.clicked.connect(self.toggle_floating)
+        lay.addWidget(self.floating_btn)
 
         self.quick_btn = PillPushButton(FIF.BROOM, "释放内存")
         self.quick_btn.setCheckable(False)
@@ -250,13 +300,98 @@ class MainWindow(FluentWindow):
             from ui.desktop_tools import FloatingMonitor
             self.floating = FloatingMonitor()
             self.floating.navigate.connect(self._floating_goto)
+            if hasattr(self.floating, "clickThroughChanged") and hasattr(self, "act_click_through"):
+                self.floating.clickThroughChanged.connect(self.act_click_through.setVisible)
+            self.floating.closed.connect(lambda: (self._sync_floating_actions(False),
+                                                  self._sync_poll_mode()))
             if self._last_data:
                 self.floating.update_data(self._last_data)
-        self.floating.setVisible(not self.floating.isVisible())
+            screen = self.screen()
+            if screen and not self.cfg.floating_pos:   # 有记忆位置时由浮窗自己恢复
+                rect = screen.availableGeometry()
+                self.floating.move(rect.right() - self.floating.width() - 18, rect.top() + 18)
+        visible = not self.floating.isVisible()
+        self.floating.setVisible(visible)
+        self._sync_floating_actions(visible)
+        self._sync_poll_mode()
+
+    def _cancel_click_through(self):
+        if self.floating is not None and hasattr(self.floating, "set_click_through"):
+            self.floating.set_click_through(False)
+
+    def _sync_floating_actions(self, visible):
+        self.floating_btn.setText("隐藏浮窗" if visible else "性能浮窗")
+        if hasattr(self, "act_floating"):
+            self.act_floating.setText("隐藏性能浮窗" if visible else "显示性能浮窗")
 
     def _floating_goto(self,name):
         self._show_window()
         self.goto(name)
+
+    # ================================================================ 资源回收
+    PAGE_IDLE_SECONDS = 300        # 窗口可见时：超过 5 分钟未打开的页面被回收
+    HIDDEN_RELEASE_SECONDS = 45    # 窗口隐藏到托盘 45 秒后：回收概览以外的全部页面
+
+    def _release_idle_pages(self) -> None:
+        now = time.monotonic()
+        hidden_long = (self._hidden_since is not None
+                       and now - self._hidden_since >= self.HIDDEN_RELEASE_SECONDS)
+        released = 0
+        for lp in self.lazy:
+            if lp.page is None or lp.objectName() == "overview":
+                continue
+            if lp is self.stackedWidget.currentWidget() and not hidden_long:
+                continue
+            idle = now - getattr(lp, "last_seen", now)
+            if hidden_long or idle >= self.PAGE_IDLE_SECONDS:
+                released += lp.release()
+        if released or hidden_long:
+            self._trim_memory()
+
+    @staticmethod
+    def _trim_memory() -> None:
+        """回收 Python 垃圾并把本进程的空闲工作集交还系统。"""
+        import gc
+        gc.collect()
+        if os.name == "nt":
+            try:
+                import ctypes
+                from ctypes import wintypes
+                k32 = ctypes.WinDLL("kernel32")
+                k32.GetCurrentProcess.restype = wintypes.HANDLE
+                k32.SetProcessWorkingSetSize.argtypes = [
+                    wintypes.HANDLE, ctypes.c_size_t, ctypes.c_size_t]
+                minus_one = ctypes.c_size_t(-1).value
+                k32.SetProcessWorkingSetSize(k32.GetCurrentProcess(), minus_one, minus_one)
+            except Exception:
+                pass
+
+    def _sync_poll_mode(self) -> None:
+        """窗口和浮窗都不可见时，采集线程切到低频后台模式。"""
+        if getattr(self, "poller", None) is None:
+            return
+        floating = self.floating is not None and self.floating.isVisible()
+        background = not self.isVisible() and not floating
+        self.poller.set_background(background)
+        if background:
+            if self._hidden_since is None:
+                self._hidden_since = time.monotonic()
+                # 隐藏后稍等片刻再回收，避免来回切换时反复重建
+                QTimer.singleShot(self.HIDDEN_RELEASE_SECONDS * 1000 + 500,
+                                  self._release_idle_pages)
+        else:
+            self._hidden_since = None
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._sync_poll_mode()
+        # 隐藏期间概览没有刷新，用最近一次数据立即补一帧
+        if self._last_data is not None and self.lazy and self.lazy[0].page is not None:
+            self.lazy[0].page.update_data(self._last_data)
+
+    def hideEvent(self, event) -> None:
+        super().hideEvent(event)
+        self._sync_poll_mode()
 
     def _repaint_all(self, *_):
         for w in self.findChildren(QWidget):
@@ -439,6 +574,12 @@ class MainWindow(FluentWindow):
             menu = RoundMenu(parent=self)
             menu.addAction(Action(FIF.HOME, "显示主窗口", triggered=self._show_window))
             menu.addAction(Action(FIF.BROOM, "立即释放内存", triggered=self._quick_clean))
+            self.act_floating = Action(FIF.PIN, "显示性能浮窗", triggered=self.toggle_floating)
+            menu.addAction(self.act_floating)
+            self.act_click_through = Action(FIF.CANCEL, "取消浮窗鼠标穿透",
+                                            triggered=self._cancel_click_through)
+            self.act_click_through.setVisible(False)
+            menu.addAction(self.act_click_through)
             self.act_pause = Action(FIF.PAUSE, "暂停监控", triggered=self._toggle_pause)
             menu.addAction(self.act_pause)
             menu.addSeparator()

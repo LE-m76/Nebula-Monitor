@@ -1,429 +1,433 @@
-"""Fluent utility hub, preserving the existing image conversion page."""
-from datetime import datetime
+"""实用工具：启动器磁贴网格（搜索 / 最近使用 / 分组）+ 按需创建的工具详细视图。
+
+- 列表：每个工具一块磁贴（彩色图标徽章、标题、一行说明、可选状态胶囊），整块可点击，
+  支持键盘（Tab 聚焦、Enter / Space 打开）。
+- 详情：统一页头（返回工具列表、图标、标题、说明、状态胶囊）+ 工具自身的双栏布局。
+  详细视图在第一次打开时才创建；Esc 返回列表。
+- 保持唤醒、计时提醒、窗口置顶快捷键属于页面级服务，离开详情后继续生效；
+  有它们在运行时 ``can_release()`` 返回 False，避免页面被回收。
+"""
+from __future__ import annotations
+
 import ctypes
-import os
-from pathlib import Path
-import time
-from PySide6.QtCore import Qt, QTimer, QUrl
-from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import QApplication, QFileDialog, QHBoxLayout, QVBoxLayout, QWidget
-from qfluentwidgets import ComboBox, LineEdit, SpinBox, CheckBox, BodyLabel, PlainTextEdit, MessageBox
-from core import file_tools, windows_tools, updates
-from ui.feature_base import FeaturePage, table, fill
+from importlib import import_module
+
+from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QKeySequence, QShortcut, QColor
+from PySide6.QtWidgets import QWidget, QVBoxLayout, QGridLayout, QHBoxLayout
+from qfluentwidgets import SearchLineEdit, StrongBodyLabel, FluentIcon as FIF
+
+from ui.feature_base import FeaturePage
 from ui.common import notify
-from ui.desktop_tools import ColorPicker, TopmostHotkey
+from ui.tools.base import ToolTile, ToolHeader, StatePanel, caption
+from ui.tools.services import AwakeService, ReminderService, fmt_left_short
+
+# (key, 分组, 标题, 图标, 说明, 搜索关键词, 视图 "模块:类" 或 None 表示直接执行的动作)
+TOOLS = (
+    ("convert", "图片与文件", "图片转换", FIF.IMAGE_EXPORT, "批量转换 PNG / JPG / WEBP 等格式，调整质量与尺寸",
+     "格式 压缩 webp jpg png convert", "ui.tools_page:ImageConversionPanel"),
+    ("image", "图片与文件", "图片处理", FIF.PHOTO, "裁剪、旋转、添加文字水印，实时预览并去除 EXIF",
+     "裁剪 旋转 水印 exif crop", "ui.tools.file_views:ImageView"),
+    ("hash", "图片与文件", "文件校验", FIF.FINGERPRINT, "计算 SHA-256 / MD5 等校验值并与预期值比对",
+     "哈希 hash sha md5 校验 完整性", "ui.tools.file_views:HashView"),
+    ("rename", "图片与文件", "批量重命名", FIF.EDIT, "查找替换、前后缀与序号，预览确认后再执行",
+     "改名 rename 序号 前缀", "ui.tools.file_views:RenameView"),
+    ("listing", "图片与文件", "目录清单", FIF.DOCUMENT, "生成文件夹目录树，复制或导出为文本",
+     "目录 树 tree 导出 列表", "ui.tools.file_views:ListingView"),
+    ("owners", "图片与文件", "文件占用", FIF.SEARCH, "查找正在使用某个文件的程序",
+     "占用 锁定 解锁 删除不了 lock", "ui.tools.file_views:OwnersView"),
+    ("floating", "桌面与系统", "性能浮窗", FIF.SPEED_HIGH, "在桌面置顶显示 CPU、内存与实时网速",
+     "悬浮窗 浮窗 置顶 监控", None),
+    ("color", "桌面与系统", "屏幕取色", FIF.PALETTE, "拾取屏幕任意颜色，复制 HEX / RGB / HSL",
+     "颜色 取色 hex rgb 吸管", "ui.tools.desktop_views:ColorView"),
+    ("awake", "桌面与系统", "保持唤醒", FIF.POWER_BUTTON, "在指定时长内阻止电脑睡眠",
+     "唤醒 休眠 睡眠 不息屏 caffeine", "ui.tools.desktop_views:AwakeView"),
+    ("topmost", "桌面与系统", "窗口置顶", FIF.PIN, "用 Ctrl+Alt+T 让任意窗口保持在最前",
+     "置顶 前台 快捷键 pin", "ui.tools.desktop_views:TopmostView"),
+    ("audio", "桌面与系统", "音频输出", FIF.SPEAKERS, "切换 Windows 默认播放设备",
+     "声音 扬声器 耳机 音频 设备", "ui.tools.desktop_views:AudioView"),
+    ("reminder", "桌面与系统", "计时提醒", FIF.STOP_WATCH, "倒计时、番茄钟与重复休息提醒",
+     "倒计时 计时 番茄 提醒 闹钟", "ui.tools.desktop_views:ReminderView"),
+)
+GROUP_ORDER = ("图片与文件", "桌面与系统")
+MAX_RECENT = 4
+TILE_MIN = 280
 
 
-class FilePathEdit(LineEdit):
-    def __init__(self):
-        super().__init__()
-        self.setAcceptDrops(True)
+class _Section(QWidget):
+    """分组标题 + 自适应列数的磁贴网格。"""
 
-    def dragEnterEvent(self,event):
-        if event.mimeData().hasUrls() and any(u.isLocalFile() for u in event.mimeData().urls()):
-            event.acceptProposedAction()
-        else:
-            super().dragEnterEvent(event)
+    def __init__(self, title: str, parent=None):
+        super().__init__(parent)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(10)
+        head = QHBoxLayout()
+        head.setSpacing(8)
+        self.title = StrongBodyLabel(title)
+        head.addWidget(self.title)
+        self.count = caption("", wrap=False)
+        head.addWidget(self.count)
+        head.addStretch(1)
+        lay.addLayout(head)
+        self.grid = QGridLayout()
+        self.grid.setContentsMargins(0, 0, 0, 0)
+        self.grid.setHorizontalSpacing(12)
+        self.grid.setVerticalSpacing(12)
+        lay.addLayout(self.grid)
+        self.tiles: list[ToolTile] = []
+        self.cols = 0
 
-    def dropEvent(self,event):
-        for url in event.mimeData().urls():
-            if url.isLocalFile():
-                self.setText(url.toLocalFile())
-                event.acceptProposedAction()
-                return
+    def set_tiles(self, tiles: list[ToolTile]) -> None:
+        for t in self.tiles:
+            self.grid.removeWidget(t)
+            if t not in tiles:
+                t.hide()
+        self.tiles = list(tiles)
+        self.cols = 0
+
+    def reflow(self, cols: int) -> None:
+        visible = [t for t in self.tiles if t.property("match") is not False]
+        for t in self.tiles:
+            self.grid.removeWidget(t)
+        for i, t in enumerate(visible):
+            self.grid.addWidget(t, i // cols, i % cols)
+            t.show()
+        for t in self.tiles:
+            if t not in visible:
+                t.hide()
+        for c in range(4):
+            self.grid.setColumnStretch(c, 1 if c < cols else 0)
+        self.cols = cols
+        self.count.setText(f"{len(visible)} 个工具" if visible else "")
+        self.setVisible(bool(visible))
 
 
 class UtilitiesPage(FeaturePage):
-    def __init__(self,parent=None):
-        super().__init__('utilities','实用工具','文件、桌面与系统小工具',parent)
-        self.selector = ComboBox()
-        self.names = ['图片转换','文件校验','批量重命名','目录清单','屏幕取色','保持唤醒',
-                      '窗口置顶','音频输出','计时提醒','文件占用','图片处理','版本更新']
-        self.selector.addItems(self.names)
-        self.actions.addWidget(self.selector)
-        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        self.panels = {}
-        self.current_panel = None
-        self.timer = QTimer(self)
-        self.timer.setInterval(1000)
-        self.timer.timeout.connect(self.tick)
-        self.timer.start()
-        self.awake_until = 0
-        self.remind_until = 0
-        self.remind_repeat = 0
-        self.hotkey = TopmostHotkey()
-        self.hotkey.changed.connect(lambda text:self.status.setText(text))
-        self.selector.currentIndexChanged.connect(self.switch)
-        self.switch(0)
+    topmost_changed = Signal()
 
-    def switch(self,index):
-        if not 0 <= index < len(self.names):
+    def __init__(self, parent=None):
+        super().__init__("utilities", "实用工具", "文件、图片、桌面与系统小工具", parent)
+        self.status.hide()
+        self.meta = {t[0]: t for t in TOOLS}
+        # 有详细视图的工具（动作类磁贴如「性能浮窗」不在其中）
+        self.tools = {t[0]: (t[0], t[2], t[3], t[4], t[6]) for t in TOOLS if t[6]}
+        self.panels: dict = {}
+        self.current_panel = None
+        self.open_tool_key = None
+        self.catalog_scroll = 0
+        self.recent: list[str] = self._load_recent()
+        self.hotkey = None
+        self._left_page = False
+
+        # 页面级服务
+        self.awake = AwakeService(self)
+        self.reminder = ReminderService(self)
+        self.awake.changed.connect(self._update_chips)
+        self.reminder.changed.connect(self._update_chips)
+        self.reminder.fired.connect(self._reminder_fired)
+
+        # 标题栏右侧：搜索
+        self.search = SearchLineEdit()
+        self.search.setPlaceholderText("搜索工具")
+        self.search.setFixedWidth(260)
+        self.search.textChanged.connect(self._filter)
+        self.actions.insertWidget(0, self.search)
+
+        # 详情页头
+        self.header = ToolHeader(self.view)
+        self.header.hide()
+        self.back_btn = self.header.back_btn
+        self.back_btn.clicked.connect(self.show_catalog)
+        self.vbox.addWidget(self.header)
+
+        self.catalog = self._build_catalog()
+        QShortcut(QKeySequence(Qt.Key_Escape), self, self._on_escape,
+                  context=Qt.WidgetWithChildrenShortcut)
+        self.show_catalog()
+        self._update_chips()
+
+    # ------------------------------------------------------------ 列表
+    def _make_tile(self, key: str) -> ToolTile:
+        _k, _g, title, icon, desc, _kw, _v = self.meta[key]
+        tile = ToolTile(key, title, icon, desc, lambda k=key: self.open_tool(k))
+        self.tiles_by_key.setdefault(key, []).append(tile)
+        return tile
+
+    def _build_catalog(self) -> QWidget:
+        catalog = QWidget(self.view)
+        lay = QVBoxLayout(catalog)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(22)
+        self.tiles_by_key: dict[str, list[ToolTile]] = {}
+        self.recent_section = _Section("最近使用")
+        lay.addWidget(self.recent_section)
+        self.recent_tiles = {}
+        self.sections = []
+        for group in GROUP_ORDER:
+            sec = _Section(group)
+            sec.set_tiles([self._make_tile(t[0]) for t in TOOLS if t[1] == group])
+            for t in sec.tiles:
+                t.setProperty("match", True)
+            self.sections.append(sec)
+            lay.addWidget(sec)
+        self.no_match = StatePanel(min_height=240)
+        self.no_match.show_state(FIF.SEARCH, "没有找到匹配的工具", "换个关键词试试，例如「图片」「校验」「唤醒」",
+                                 "清除搜索", lambda: self.search.clear())
+        self.no_match.hide()
+        lay.addWidget(self.no_match)
+        lay.addStretch(1)
+        self._sync_recent()
+        return catalog
+
+    def _columns(self) -> int:
+        w = self.viewport().width() - 64
+        return max(1, min(4, (w + 12) // (TILE_MIN + 12)))
+
+    def _reflow(self) -> None:
+        cols = self._columns()
+        for sec in (self.recent_section, *self.sections):
+            sec.reflow(cols)
+        if self.search.text().strip():
+            self.recent_section.hide()
+
+    def resizeEvent(self, e) -> None:
+        super().resizeEvent(e)
+        if self.current_panel is self.catalog and self._columns() != self.sections[0].cols:
+            self._reflow()
+
+    def _sync_recent(self) -> None:
+        tiles = []
+        for key in self.recent[:MAX_RECENT]:
+            tile = self.recent_tiles.get(key)
+            if tile is None:
+                tile = self.recent_tiles[key] = self._make_tile(key)
+            tile.setProperty("match", True)
+            tiles.append(tile)
+        for key, tile in self.recent_tiles.items():
+            if tile not in tiles:
+                tile.setProperty("match", False)
+        self.recent_section.set_tiles(tiles + [t for t in self.recent_tiles.values() if t not in tiles])
+        self._update_chips()
+
+    def _filter(self, text: str) -> None:
+        words = text.strip().lower().split()
+        any_match = False
+        for sec in self.sections:
+            for tile in sec.tiles:
+                _k, group, title, _i, desc, kw, _v = self.meta[tile.key]
+                hay = f"{title} {desc} {kw} {tile.key}".lower()
+                ok = all(w in hay for w in words)
+                tile.setProperty("match", ok)
+                any_match |= ok
+        self._reflow()
+        self.recent_section.setVisible(not words and bool(self.recent))
+        self.no_match.setVisible(not any_match)
+
+    def _load_recent(self) -> list[str]:
+        try:
+            from core.config import get_settings, Settings
+            if "recent_tools" in Settings.__dataclass_fields__:  # type: ignore[attr-defined]
+                return [k for k in get_settings().recent_tools if k in dict.fromkeys(t[0] for t in TOOLS)]
+        except Exception:  # noqa: BLE001
+            pass
+        return []
+
+    def _remember(self, key: str) -> None:
+        self.recent = [key, *[k for k in self.recent if k != key]][:MAX_RECENT]
+        try:
+            from core.config import get_settings, Settings
+            if "recent_tools" in Settings.__dataclass_fields__:  # type: ignore[attr-defined]
+                cfg = get_settings()
+                cfg.recent_tools = list(self.recent)
+                cfg.save()
+        except Exception:  # noqa: BLE001
+            pass
+
+    # ------------------------------------------------------------ 状态胶囊
+    def _chip(self, key: str) -> tuple[str, str]:
+        if key == "awake" and self.awake.active:
+            if not self.awake.total:
+                return "运行中 · 不限时", "amber"
+            return f"运行中 · {fmt_left_short(self.awake.remaining())}", "amber"
+        if key == "reminder" and self.reminder.active:
+            if self.reminder.paused:
+                return "已暂停", "gray"
+            return f"进行中 · {fmt_left_short(self.reminder.remaining())}", "blue"
+        if key == "topmost" and self.hotkey is not None and self.hotkey.enabled:
+            n = len(self.hotkey.targets)
+            return ("Ctrl+Alt+T 已启用" + (f" · {n} 个窗口" if n else "")), "green"
+        if key == "floating":
+            fl = getattr(self.window(), "floating", None)
+            if fl is not None and fl.isVisible():
+                return "显示中", "green"
+        return "", "gray"
+
+    def _update_chips(self, *_):
+        for key, tiles in getattr(self, "tiles_by_key", {}).items():
+            text, kind = self._chip(key)
+            for t in tiles:
+                t.set_chip(text, kind)
+        if self.open_tool_key:
+            self.header.set_chip(*self._chip(self.open_tool_key))
+
+    # ------------------------------------------------------------ 导航
+    def open_tool(self, key):
+        if key == "floating":
+            win = self.window()
+            if hasattr(win, "toggle_floating"):
+                win.toggle_floating()
+            self._remember(key)
+            QTimer.singleShot(0, self._update_chips)
             return
-        panel = self.panels.get(index)
-        if panel is self.current_panel and panel is not None:
+        if key not in self.tools or key == self.open_tool_key:
             return
+        if self.current_panel is self.catalog:
+            self.catalog_scroll = self.verticalScrollBar().value()
+        else:
+            self._leave_current()
+        _, title, icon, description, target = self.tools[key]
+        panel = self.panels.get(key)
         if panel is None:
-            if index == 0:
-                from ui.tools_page import ImageConversionPanel
-                panel = ImageConversionPanel(self.view)
-            else:
-                panel = QWidget(self.view)
-                layout = QVBoxLayout(panel)
-                layout.setContentsMargins(0,0,0,0)
-                self._layout = layout
-                getattr(self,['_','build_hash','build_rename','build_listing','build_color','build_awake',
-                              'build_topmost','build_audio','build_reminder','build_owners','build_image','build_update'][index])()
-                layout.addStretch(1)
-            self.panels[index] = panel
-        # Only the visible tool should set the scroll area's minimum size.
+            module, cls = target.split(":")
+            klass = getattr(import_module(module), cls)
+            panel = klass(self.view) if key == "convert" else klass(self, self.view)
+            self.panels[key] = panel
+            if key == "rename":
+                self.rename_table = panel.table   # 兼容旧接口
+        self.open_tool_key = key
+        self.header.set_tool(key, title, icon, description)
+        self._set_catalog_chrome(False)
+        self._show_panel(panel)
+        self._remember(key)
+        self._update_chips()
+        if hasattr(panel, "on_enter"):
+            panel.on_enter()
+        self.back_btn.setFocus()
+
+    def show_catalog(self):
+        self._leave_current()
+        self.open_tool_key = None
+        self._set_catalog_chrome(True)
+        if self.current_panel is not self.catalog:
+            self._sync_recent()
+            self._show_panel(self.catalog)
+            self._filter(self.search.text())
+            QTimer.singleShot(0, lambda: self.verticalScrollBar().setValue(self.catalog_scroll)
+                              if self.current_panel is self.catalog else None)
+        self._update_chips()
+
+    def _leave_current(self) -> None:
+        panel = self.current_panel
+        if panel is not None and panel is not self.catalog and hasattr(panel, "on_leave"):
+            panel.on_leave()
+
+    def _set_catalog_chrome(self, catalog: bool) -> None:
+        self.title_label.setVisible(catalog)
+        self.subtitle_label.setVisible(catalog)
+        for i in range(self.actions.count()):
+            w = self.actions.itemAt(i).widget()
+            if w is not None:
+                w.setVisible(catalog)
+        self.header.setVisible(not catalog)
+
+    def _show_panel(self, panel):
         if self.current_panel is not None:
             self.vbox.removeWidget(self.current_panel)
             self.current_panel.hide()
         self.current_panel = panel
         self.vbox.addWidget(panel)
         panel.show()
-        self.status.setVisible(index != 0)
         self.verticalScrollBar().setValue(0)
         self.horizontalScrollBar().setValue(0)
 
-    def section(self,title,hint=''):
-        from ui.common import Card
-        c = Card(title,hint)
-        self._layout.addWidget(c)
-        return c.body
+    def _on_escape(self) -> None:
+        if self.current_panel is not self.catalog:
+            self.show_catalog()
+        elif self.search.text():
+            self.search.clear()
 
-    def edit(self,layout,placeholder='',value=''):
-        e = FilePathEdit()
-        e.setPlaceholderText(placeholder)
-        e.setText(value)
-        layout.addWidget(e)
-        return e
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._left_page or self.current_panel is None:
+            self._left_page = False
+            self.show_catalog()
+        else:
+            self._update_chips()
 
-    def spin(self,layout,label,low,high,value):
-        row = QHBoxLayout()
-        row.addWidget(BodyLabel(label))
-        s = SpinBox()
-        s.setRange(low,high)
-        s.setValue(value)
-        row.addWidget(s)
-        row.addStretch(1)
-        layout.addLayout(row)
-        return s
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        win = self.window()
+        # 只有在窗口内切换到其他页面时才回到列表；窗口最小化 / 隐藏到托盘（含取色时）保持当前工具
+        if win is not None and win.isVisible() and not win.isMinimized():
+            self._left_page = True
+            self._leave_current()
 
-    def output(self,layout):
-        e = PlainTextEdit()
-        e.setReadOnly(True)
-        e.setMinimumHeight(140)
-        layout.addWidget(e)
-        return e
+    # ------------------------------------------------------------ 服务
+    def _reminder_fired(self, text: str) -> None:
+        host = self.window()
+        tray = getattr(host, "tray", None)
+        if tray is not None:
+            tray.showMessage("Nebula Monitor · 提醒", text)
+        notify(self, "info", "计时提醒", text, duration=10000)
 
-    def guard(self,fn):
-        try:
-            fn()
-        except Exception as exc:
-            self._error(str(exc))
+    def set_topmost_enabled(self, on: bool) -> None:
+        if self.hotkey is None:
+            if not on:
+                return
+            from ui.desktop_tools import TopmostHotkey
+            self.hotkey = TopmostHotkey()
+            self.hotkey.changed.connect(self._hotkey_changed)
+        if not on:
+            # 关闭快捷键时一并取消本程序置顶的窗口，避免遗留
+            for hwnd in list(self.hotkey.targets):
+                self.unpin_window(hwnd)
+        self.hotkey.enable(on)
+        self._update_chips()
+        self.topmost_changed.emit()
 
-    def build_hash(self):
-        l = self.section('文件哈希校验','选择文件后计算 SHA-256 或 MD5，校验值可直接粘贴比对')
-        self.hash_path = self.edit(l,'选择文件')
-        self.button('选择文件',lambda:self.pick_file(self.hash_path),l)
-        self.hash_kind = ComboBox()
-        self.hash_kind.addItems(['SHA-256','MD5'])
-        l.addWidget(self.hash_kind)
-        self.hash_expected = self.edit(l,'可选：粘贴预期校验值')
-        self.hash_output = self.output(l)
-        self.hash_btn = self.button('计算并比对',self.hash_run,l)
-        self.button('复制校验值',lambda:QApplication.clipboard().setText(getattr(self,'last_hash','')),l)
+    def _hotkey_changed(self, text: str) -> None:
+        notify(self, "info", text, "", duration=1400)
+        self._update_chips()
+        self.topmost_changed.emit()
 
-    def pick_file(self,target):
-        path,_ = QFileDialog.getOpenFileName(self,'选择文件')
-        if path:
-            target.setText(path)
-
-    def hash_run(self):
-        path = self.hash_path.text()
-        kind = ['sha256','md5'][self.hash_kind.currentIndex()]
-        expected = self.hash_expected.text().strip().lower().replace(' ','')
-        self.hash_output.setPlainText('正在计算…')
-        def done(value):
-            self.last_hash = value
-            self.hash_output.setPlainText(value+('\n校验一致' if expected==value else '\n校验不一致') if expected else value)
-        self.run(lambda:file_tools.hash_file(path,kind),done,self.hash_btn)
-
-    def build_rename(self):
-        l = self.section('批量重命名','先预览再执行；冲突时拒绝覆盖，支持日期前缀与序号')
-        self.rename_paths = []
-        self.button('选择文件',self.rename_choose,l)
-        self.rename_search = self.edit(l,'查找文字（可留空）')
-        self.rename_replace = self.edit(l,'替换为（可留空）')
-        self.rename_prefix = self.edit(l,'前缀（可用 {date} 插入今天日期）')
-        self.rename_number = CheckBox('添加序号')
-        l.addWidget(self.rename_number)
-        self.rename_start = self.spin(l,'起始序号',0,999999,1)
-        self.rename_table = table(['原文件','新文件'],270)
-        l.addWidget(self.rename_table)
-        self.button('预览',lambda:self.guard(self.rename_preview),l)
-        self.rename_btn = self.button('执行重命名',lambda:self.guard(self.rename_apply),l)
-
-    def rename_choose(self):
-        paths,_ = QFileDialog.getOpenFileNames(self,'选择文件')
-        if paths:
-            self.rename_paths = paths
-            fill(self.rename_table,[[p,'待预览'] for p in paths])
-
-    def rename_preview(self):
-        prefix = self.rename_prefix.text().replace('{date}',datetime.now().strftime('%Y-%m-%d'))
-        self.rename_current = file_tools.rename_plan(self.rename_paths,self.rename_search.text(),self.rename_replace.text(),
-                                                    prefix,self.rename_start.value(),self.rename_number.isChecked())
-        fill(self.rename_table,self.rename_current)
-        return self.rename_current
-
-    def rename_apply(self):
-        plan = self.rename_preview()
-        if not plan:
+    def unpin_window(self, hwnd: int) -> None:
+        if self.hotkey is None:
             return
-        box = MessageBox('确认重命名',f'将按当前预览重命名 {len(plan)} 个文件。',self.window())
-        if box.exec():
-            def done(count):
-                self.rename_paths = [b for a,b in plan]
-                self.status.setText(f'已重命名 {count} 个文件')
-            self.run(lambda:file_tools.apply_rename(plan),done,self.rename_btn)
+        user = ctypes.windll.user32
+        if user.IsWindow(ctypes.c_void_p(hwnd)):
+            user.SetWindowPos(ctypes.c_void_p(hwnd), ctypes.c_void_p(-2), 0, 0, 0, 0, 0x13)
+        self.hotkey.targets.discard(hwnd)
+        self._update_chips()
 
-    def build_listing(self):
-        l = self.section('文件夹清单','将文件夹结构保存为 UTF-8 文本')
-        self.list_path = self.edit(l,'选择文件夹')
-        self.button('选择文件夹',lambda:self.pick_dir(self.list_path),l)
-        self.list_recursive = CheckBox('包含子文件夹')
-        self.list_recursive.setChecked(True)
-        l.addWidget(self.list_recursive)
-        self.list_output = self.output(l)
-        self.list_btn = self.button('生成预览',self.list_preview,l)
-        self.button('导出文本',self.list_save,l)
+    # ------------------------------------------------------------ 生命周期
+    def _views(self):
+        return [p for p in self.panels.values()]
 
-    def pick_dir(self,target):
-        path = QFileDialog.getExistingDirectory(self,'选择文件夹')
-        if path:
-            target.setText(path)
-
-    def list_preview(self):
-        root = self.list_path.text()
-        if not os.path.isdir(root):
-            self.status.setText('请先选择有效文件夹')
-            return
-        recursive = self.list_recursive.isChecked()
-        self.run(lambda:file_tools.directory_listing(root,recursive),self.list_output.setPlainText,self.list_btn)
-
-    def list_save(self):
-        path,_ = QFileDialog.getSaveFileName(self,'导出清单','directory.txt','文本 (*.txt)')
-        if path:
-            self.guard(lambda:Path(path).write_text(self.list_output.toPlainText(),encoding='utf-8'))
-
-    def build_color(self):
-        l = self.section('屏幕取色','将鼠标移到目标屏幕后开始取色；Esc 取消')
-        self.color_hex = self.edit(l,'HEX')
-        self.color_rgb = self.edit(l,'RGB')
-        self.color_recent = ComboBox()
-        from core.config import get_settings
-        self.color_recent.addItems(get_settings().recent_colors)
-        l.addWidget(self.color_recent)
-        self.color_recent.currentTextChanged.connect(lambda text:QApplication.clipboard().setText(text))
-        self.button('开始取色',self.pick_color,l)
-        self.button('复制 HEX',lambda:QApplication.clipboard().setText(self.color_hex.text()),l)
-        self.button('复制 RGB',lambda:QApplication.clipboard().setText(self.color_rgb.text()),l)
-
-    def pick_color(self):
-        self.picker = ColorPicker()
-        self.picker.picked.connect(self.color_done)
-        self.picker.show()
-        self.picker.activateWindow()
-
-    def color_done(self,hex_value,rgb):
-        from core.config import get_settings
-        self.color_hex.setText(hex_value)
-        self.color_rgb.setText(rgb)
-        self.color_recent.insertItem(0,hex_value)
-        while self.color_recent.count()>12:
-            self.color_recent.removeItem(12)
-        self.color_recent.setCurrentIndex(0)
-        QApplication.clipboard().setText(hex_value)
-        settings = get_settings()
-        settings.recent_colors = [hex_value,*[c for c in settings.recent_colors if c!=hex_value]][:12]
-        settings.save()
-        self.status.setText('颜色已复制')
-
-    def build_awake(self):
-        l = self.section('保持唤醒','仅在程序运行期间阻止休眠，到期或退出时自动恢复')
-        self.awake_minutes = self.spin(l,'持续分钟',1,1440,30)
-        self.awake_screen = CheckBox('同时保持屏幕点亮')
-        l.addWidget(self.awake_screen)
-        self.awake_status = BodyLabel('未启用')
-        l.addWidget(self.awake_status)
-        self.button('开始保持唤醒',lambda:self.guard(self.awake_start),l)
-        self.button('停止',self.awake_stop,l)
-
-    def awake_start(self):
-        flags = 0x80000001 | (2 if self.awake_screen.isChecked() else 0)
-        if not ctypes.windll.kernel32.SetThreadExecutionState(flags):
-            raise RuntimeError('无法设置保持唤醒')
-        self.awake_until = time.monotonic()+self.awake_minutes.value()*60
-        self.tick()
-
-    def awake_stop(self):
-        ctypes.windll.kernel32.SetThreadExecutionState(0x80000000)
-        self.awake_until = 0
-        if hasattr(self,'awake_status'):
-            self.awake_status.setText('未启用')
-
-    def build_topmost(self):
-        l = self.section('窗口置顶','启用后，切到目标窗口按 Ctrl+Alt+T；再次按下取消置顶')
-        self.topmost_on = CheckBox('启用全局快捷键 Ctrl+Alt+T')
-        l.addWidget(self.topmost_on)
-        self.topmost_on.toggled.connect(self.topmost_toggle)
-        self.button('显示 / 隐藏性能悬浮窗',lambda:self.window().toggle_floating(),l)
-
-    def topmost_toggle(self,on):
-        try:
-            self.hotkey.enable(on)
-        except Exception as exc:
-            self.topmost_on.blockSignals(True)
-            self.topmost_on.setChecked(False)
-            self.topmost_on.blockSignals(False)
-            self._error(str(exc))
-
-    def build_audio(self):
-        l = self.section('音频输出','切换默认播放设备，包含系统、媒体和通信角色')
-        self.audio_select = ComboBox()
-        l.addWidget(self.audio_select)
-        self.audio_rows = []
-        self.audio_refresh = self.button('刷新设备',self.audio_load,l)
-        self.audio_switch = self.button('切换输出',self.audio_apply,l)
-        self.audio_load()
-
-    def audio_load(self):
-        def done(rows):
-            self.audio_rows = rows
-            self.audio_select.clear()
-            for r in rows:
-                self.audio_select.addItem(r['name']+('（当前）' if r['default'] else ''))
-            self.audio_select.setCurrentIndex(next((i for i,r in enumerate(rows) if r['default']),0))
-        self.run(windows_tools.audio_devices,done,self.audio_refresh)
-
-    def audio_apply(self):
-        i = self.audio_select.currentIndex()
-        if 0<=i<len(self.audio_rows):
-            device_id = self.audio_rows[i]['id']
-            self.run(lambda:windows_tools.set_audio(device_id),lambda _:self.audio_load(),self.audio_switch)
-
-    def build_reminder(self):
-        l = self.section('倒计时与休息提醒','程序退出后不再计时；开启重复可作为休息提醒')
-        self.reminder_minutes = self.spin(l,'倒计时分钟',1,1440,25)
-        self.reminder_repeat = CheckBox('重复提醒')
-        l.addWidget(self.reminder_repeat)
-        self.reminder_text = self.edit(l,'提醒内容','该休息一下了')
-        self.reminder_status = BodyLabel('尚未开始')
-        l.addWidget(self.reminder_status)
-        self.button('开始计时',self.reminder_start,l)
-        self.button('停止计时',self.reminder_stop,l)
-
-    def reminder_start(self):
-        self.remind_until = time.monotonic()+self.reminder_minutes.value()*60
-        self.remind_repeat = self.reminder_minutes.value()*60 if self.reminder_repeat.isChecked() else 0
-        self.tick()
-
-    def reminder_stop(self):
-        self.remind_until = 0
-        self.reminder_status.setText('已停止')
-
-    def tick(self):
-        now = time.monotonic()
-        if self.awake_until:
-            if now>=self.awake_until:
-                self.awake_stop()
-            else:
-                self.awake_status.setText(f'保持唤醒中，剩余 {int(self.awake_until-now)//60} 分 {int(self.awake_until-now)%60} 秒')
-        if self.remind_until:
-            left = max(0,int(self.remind_until-now))
-            self.reminder_status.setText(f'剩余 {left//60:02d}:{left%60:02d}')
-            if now>=self.remind_until:
-                text = self.reminder_text.text() or '倒计时结束'
-                host = self.window()
-                if getattr(host,'tray',None):
-                    host.tray.showMessage('Nebula Monitor · 提醒',text)
-                notify(self,'info','计时提醒',text,duration=10000)
-                self.remind_until = now+self.remind_repeat if self.remind_repeat else 0
-                if not self.remind_until:
-                    self.reminder_status.setText('计时完成')
-
-    def build_owners(self):
-        l = self.section('文件占用查询','查询 Windows Restart Manager 能识别的占用进程；不强制解锁或结束进程')
-        self.owner_path = self.edit(l,'选择被占用的文件')
-        self.button('选择文件',lambda:self.pick_file(self.owner_path),l)
-        self.owner_table = table(['PID','程序','服务'],300)
-        l.addWidget(self.owner_table)
-        self.owner_btn = self.button('查询占用',self.owner_run,l)
-
-    def owner_run(self):
-        path = self.owner_path.text()
-        if not os.path.isfile(path):
-            self.status.setText('请选择有效文件')
-            return
-        def done(rows):
-            fill(self.owner_table,rows)
-            self.status.setText(f'发现 {len(rows)} 个占用进程' if rows else '未发现可识别的占用进程；驱动或内核占用可能无法列出')
-        self.run(lambda:windows_tools.file_owners(path),done,self.owner_btn)
-
-    def build_image(self):
-        l = self.section('图片处理','批量输出为 PNG，不覆盖原文件；输出不保留 EXIF 拍摄信息')
-        self.image_paths = []
-        self.button('选择图片',self.image_choose,l)
-        self.image_label = BodyLabel('尚未选择图片')
-        l.addWidget(self.image_label)
-        self.image_rotation = ComboBox()
-        self.image_rotation.addItems(['不旋转','顺时针 90°','旋转 180°','逆时针 90°'])
-        l.addWidget(self.image_rotation)
-        self.crop_x = self.spin(l,'裁剪左侧 X',0,100000,0)
-        self.crop_y = self.spin(l,'裁剪顶部 Y',0,100000,0)
-        self.crop_w = self.spin(l,'裁剪宽度（0 为不裁剪）',0,100000,0)
-        self.crop_h = self.spin(l,'裁剪高度（0 为不裁剪）',0,100000,0)
-        self.watermark = self.edit(l,'可选：右下角文字水印')
-        self.image_btn = self.button('选择输出目录并处理',self.image_run,l)
-
-    def image_choose(self):
-        paths,_ = QFileDialog.getOpenFileNames(self,'选择图片','','图片 (*.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff)')
-        if paths:
-            self.image_paths = paths
-            self.image_label.setText(f'已选择 {len(paths)} 张图片')
-
-    def image_run(self):
-        if not self.image_paths:
-            self.status.setText('请先选择图片')
-            return
-        dest = QFileDialog.getExistingDirectory(self,'选择输出目录')
-        if not dest:
-            return
-        from core.image_processing import process_images
-        options = dict(rotation=[0,-90,180,90][self.image_rotation.currentIndex()],crop=(self.crop_x.value(),self.crop_y.value(),self.crop_w.value(),self.crop_h.value()),watermark=self.watermark.text())
-        paths = list(self.image_paths)
-        self.run(lambda:process_images(paths,dest,**options),lambda rows:self.status.setText('\n'.join(rows)),self.image_btn)
-
-    def build_update(self):
-        l = self.section('版本更新',f'当前版本 {updates.VERSION}；点击检查时连接 GitHub，仅打开官方 Release 页面下载')
-        self.update_output = self.output(l)
-        self.release_url = ''
-        self.update_btn = self.button('检查更新',self.update_run,l)
-        self.update_open = self.button('打开发布页面',lambda:QDesktopServices.openUrl(QUrl(self.release_url)),l)
-        self.update_open.setEnabled(False)
-
-    def update_run(self):
-        def done(data):
-            self.release_url = data['url']
-            self.update_open.setEnabled(bool(data['url']))
-            self.update_output.setPlainText(('发现新版本：' if data['new'] else '最新发布：')+data['tag']+'\n\n'+data['body'])
-        self.run(updates.check_release,done,self.update_btn)
+    def can_release(self) -> bool:
+        """有状态的工具在运行（唤醒、计时、快捷键、取色、后台任务）时不允许回收本页。"""
+        if self.awake.active or self.reminder.active:
+            return False
+        if self.hotkey is not None and self.hotkey.enabled:
+            return False
+        for view in self._views():
+            if getattr(view, "picking", False):
+                return False
+            if any(w.isRunning() for w in getattr(view, "_tasks", []) + getattr(view, "_workers", [])):
+                return False
+            job = getattr(view, "_job", None)
+            if job is not None and job.isRunning():
+                return False
+        return True
 
     def shutdown(self):
-        self.timer.stop()
-        self.awake_stop()
-        self.hotkey.shutdown()
-        if hasattr(self,'picker'):
-            self.picker.close()
+        self.awake.stop()
+        self.reminder.stop()
+        if self.hotkey is not None:
+            self.hotkey.shutdown()
+        for view in self._views():
+            if hasattr(view, "shutdown"):
+                view.shutdown()
+            cancel = getattr(view, "_cancel", None)
+            if hasattr(cancel, "set"):
+                cancel.set()

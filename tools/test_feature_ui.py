@@ -11,12 +11,14 @@ os.environ['QT_QPA_FONTDIR'] = os.path.join(os.environ.get('WINDIR',r'C:\Windows
 scratch = tempfile.TemporaryDirectory(prefix='nebula-ui-')
 os.environ['APPDATA'] = scratch.name
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from PySide6.QtCore import Qt, QPoint
+from PySide6.QtCore import Qt, QPoint, QTimer
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 from qfluentwidgets import setTheme,Theme
 from ui.main_window import MainWindow,PAGES
 from ui.feature_base import FeaturePage
+from ui.feature_base import DetailCard
+from ui.update_dialog import UpdateDialog
 
 errors = []
 
@@ -52,8 +54,9 @@ assert win.width() == min(1240, work_area.width()-32), win.geometry()
 def check_converter_layout(width, stacked):
     win.resize(width, 620)
     win.goto('tools')
+    settle(.35)
     hub = win.page('tools')
-    hub.selector.setCurrentIndex(0)
+    hub.open_tool("convert")
     settle(.35)
     converter = hub.current_panel
     source = converter.source_card.geometry()
@@ -85,10 +88,10 @@ with patch('ui.device_page.bluetooth_devices',return_value=[dict(name='测试蓝
                     win.grab().save(str(output/f'{name}_{mode}_{width}.png'))
             hub = win.page('tools')
             win.goto('tools')
-            settle()
+            settle(.35)
             assert win.stackedWidget.currentWidget().objectName()=='tools'
-            for i,name in enumerate(hub.names):
-                hub.selector.setCurrentIndex(i)
+            for i,key in enumerate(hub.tools):
+                hub.open_tool(key)
                 settle()
                 win.grab().save(str(output/f'tool_{i}_{mode}_{width}.png'))
     win.goto('overview'); settle()
@@ -105,9 +108,49 @@ with patch('ui.device_page.bluetooth_devices',return_value=[dict(name='测试蓝
     win.floating.navigate.emit('network')
     assert win.stackedWidget.currentWidget().objectName()=='network'
     win.toggle_floating()
+    assert win.floating_btn.text() == "性能浮窗"
+    network = win.page('network')
+    QTest.mouseClick(network.tabs.widget("tools"), Qt.LeftButton)
+    settle(.35)
+    assert network.tabs.currentRouteKey() == "tools"
+    assert network.speed_btn.isVisible() and not network.adapters.isVisible()
+    network.show_dns_results([("示例 DNS", "192.0.2.1", "192.0.2.2", 3, 12.0)])
+    assert network.dns_table.item(0, 0).text() == "示例 DNS"
+    win.grab().save(str(output / "network-tools.png"))
+    win.goto("devices")
+    settle(.4)
+    device_page = win.page("devices")
+    device_card = device_page.devices.itemAt(0).widget()
+    with patch.object(device_page, "show_details") as detail:
+        QTest.mouseClick(device_card, Qt.LeftButton, pos=QPoint(12, 12))
+        assert detail.call_args.args[0]["battery"] == 72
+    win.goto("settings")
+    settle(.4)
+    with patch("core.updates.check_release", return_value=dict(
+            tag="v3.0.0", body="示例更新说明", url="https://github.com/LE-m76/Nebula-Monitor/releases/tag/v3.0.0",
+            new=True, asset={"verified": True})):
+        def inspect_update():
+            dialog = win.findChild(UpdateDialog)
+            try:
+                assert dialog.details["tag"] == "v3.0.0"
+                assert win.stackedWidget.currentWidget().objectName() == "settings"
+                win.grab().save(str(output / "settings-update.png"))
+            finally:
+                dialog.done(0)
+        QTimer.singleShot(350, inspect_update)
+        win.page("settings").show_update_dialog()
+    win.goto('tools')
+    settle(.35)
     hub = win.page('tools')
-    hub.selector.setCurrentIndex(2)
+    assert hub.current_panel is hub.catalog
+    win.grab().save(str(output / "tools-catalog.png"))
+    rename_card = next(card for card in hub.catalog.findChildren(DetailCard)
+                       if card.title_label.text() == "批量重命名")
+    QTest.keyClick(rename_card, Qt.Key_Return)
+    assert hub.open_tool_key == "rename"
     assert hub.rename_table.columnCount()==2
+    hub.back_btn.click()
+    assert hub.current_panel is hub.catalog
     # Mock the tray only; test actual sustained-threshold and cooldown logic.
     tray = win.tray
     messages = []

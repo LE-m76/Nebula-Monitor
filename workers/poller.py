@@ -2,6 +2,9 @@
 
 CPU/内存每轮采集；GPU 每 2 轮；磁盘每 3 轮；系统信息每 10 轮。
 未采集项沿用上一轮结果，保证每次发射的数据结构完整。
+
+后台模式（窗口与浮窗都不可见时）：间隔拉长到至少 5 秒，跳过 GPU 与系统信息，
+磁盘每 6 轮一次——只保留托盘提示、告警、自动清理和历史记录所需的数据。
 """
 from __future__ import annotations
 import time
@@ -19,6 +22,10 @@ class StatsPoller(QThread):
         self._interval = max(500, int(interval_ms))
         self._running = True
         self._last: dict = {}
+        self._background = False
+
+    def set_background(self, on: bool) -> None:
+        self._background = bool(on)
 
     def set_interval(self, ms: int) -> None:
         self._interval = max(500, int(ms))
@@ -43,11 +50,12 @@ class StatsPoller(QThread):
                 data["mem"] = sys_stats.collect_memory()
                 data["io"] = sys_stats.collect_io()
 
-                if tick % 2 == 0 or "gpu" not in data:
+                bg = self._background
+                if (not bg and tick % 2 == 0) or "gpu" not in data:
                     data["gpu"] = gpu_stats.collect_gpu()
-                if tick % 3 == 0 or "disks" not in data:
+                if tick % (6 if bg else 3) == 0 or "disks" not in data:
                     data["disks"] = sys_stats.collect_disks()
-                if tick % 10 == 0 or "sys" not in data:
+                if (not bg and tick % 10 == 0) or "sys" not in data:
                     data["sys"] = sys_stats.collect_system_info()
 
                 self._last = data
@@ -64,6 +72,9 @@ class StatsPoller(QThread):
 
             tick += 1
             slept = 0
-            while slept < self._interval and self._running:
+            bg = self._background
+            interval = max(self._interval * 3, 5000) if bg else self._interval
+            # 模式切换（如从托盘唤出窗口）时立即结束等待，界面马上拿到新数据
+            while slept < interval and self._running and self._background == bg:
                 self.msleep(100)
                 slept += 100

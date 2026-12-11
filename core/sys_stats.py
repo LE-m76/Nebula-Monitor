@@ -76,18 +76,29 @@ def _cpu_model_cached() -> str:
     return platform.processor() or "Unknown CPU"
 
 
+_cpu_static: dict = {}
+
+
 def collect_cpu() -> CpuStats:
+    """采集 CPU；核心数等静态信息只读一次，频率每 5 秒刷新一次。"""
     stats = CpuStats()
     stats.percent = psutil.cpu_percent(interval=0.0)
-    stats.logical = psutil.cpu_count(logical=True) or 0
-    stats.cores = psutil.cpu_count(logical=False) or stats.logical
+    if "logical" not in _cpu_static:
+        logical = psutil.cpu_count(logical=True) or 0
+        _cpu_static["logical"] = logical
+        _cpu_static["cores"] = psutil.cpu_count(logical=False) or logical
+    stats.logical = _cpu_static["logical"]
+    stats.cores = _cpu_static["cores"]
     stats.per_core = psutil.cpu_percent(interval=0.0, percpu=True) or []
-    try:
-        freq = psutil.cpu_freq()
-        if freq is not None:
-            stats.freq_mhz = round(freq.current, 1)
-    except Exception:
-        stats.freq_mhz = None
+    now = time.monotonic()
+    if now - _cpu_static.get("freq_at", -1e9) >= 5:
+        try:
+            freq = psutil.cpu_freq()
+            _cpu_static["freq"] = round(freq.current, 1) if freq is not None else None
+        except Exception:
+            _cpu_static["freq"] = None
+        _cpu_static["freq_at"] = now
+    stats.freq_mhz = _cpu_static.get("freq")
     stats.temp_c = _read_cpu_temp()
     stats.model = _read_cpu_model()
     return stats
@@ -95,6 +106,8 @@ def collect_cpu() -> CpuStats:
 
 def _read_cpu_temp() -> float | None:
     """尽力读取 CPU 温度；多数桌面平台读不到，返回 None。"""
+    if not hasattr(psutil, "sensors_temperatures"):  # Windows 版 psutil 不提供
+        return None
     try:
         temps = psutil.sensors_temperatures()
         if not temps:
@@ -108,7 +121,49 @@ def _read_cpu_temp() -> float | None:
     return None
 
 
+if os.name == "nt":
+    import ctypes as _ct
+    from ctypes import wintypes as _wt
+
+    class _MEMORYSTATUSEX(_ct.Structure):
+        _fields_ = [
+            ("dwLength", _wt.DWORD),
+            ("dwMemoryLoad", _wt.DWORD),
+            ("ullTotalPhys", _ct.c_ulonglong),
+            ("ullAvailPhys", _ct.c_ulonglong),
+            ("ullTotalPageFile", _ct.c_ulonglong),
+            ("ullAvailPageFile", _ct.c_ulonglong),
+            ("ullTotalVirtual", _ct.c_ulonglong),
+            ("ullAvailVirtual", _ct.c_ulonglong),
+            ("ullAvailExtendedVirtual", _ct.c_ulonglong),
+        ]
+
+    _memstat = _MEMORYSTATUSEX()
+    _memstat.dwLength = _ct.sizeof(_MEMORYSTATUSEX)
+    _GlobalMemoryStatusEx = _ct.windll.kernel32.GlobalMemoryStatusEx
+else:
+    _GlobalMemoryStatusEx = None
+
+
 def collect_memory() -> MemStats:
+    """物理内存与提交内存。
+
+    Windows 上一次 GlobalMemoryStatusEx 拿到全部数据（与 psutil 的计算方式相同）：
+    不用 psutil.swap_memory()，它首次调用要初始化性能计数器，会卡 0.3 秒左右。
+    提交内存：页面文件总量 = 提交上限，已提交 = 上限 - 可用，与任务管理器一致。
+    """
+    if _GlobalMemoryStatusEx is not None and _GlobalMemoryStatusEx(_ct.byref(_memstat)):
+        st = _memstat
+        total, avail = st.ullTotalPhys, st.ullAvailPhys
+        used = total - avail
+        return MemStats(
+            total_bytes=total,
+            used_bytes=used,
+            available_bytes=avail,
+            percent=round(used / total * 100, 1) if total else 0.0,
+            commit_total_bytes=st.ullTotalPageFile,
+            commit_used_bytes=st.ullTotalPageFile - st.ullAvailPageFile,
+        )
     vm = psutil.virtual_memory()
     stats = MemStats(
         total_bytes=vm.total,
@@ -121,8 +176,7 @@ def collect_memory() -> MemStats:
         stats.commit_total_bytes = swap.total
         stats.commit_used_bytes = swap.used
     except Exception:
-        stats.commit_total_bytes = 0
-        stats.commit_used_bytes = 0
+        pass
     return stats
 
 

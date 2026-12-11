@@ -20,13 +20,20 @@ def connect():
         db.close()
 
 
+_last_prune = -1e9
+
+
 def record_sample(data):
     gpu, io = data.get("gpu"), data.get("io")
     with connect() as db:
         db.execute("INSERT OR REPLACE INTO samples VALUES (?,?,?,?,?,?)", (
             time.time(), data["cpu"].percent, data["mem"].percent,
             getattr(gpu, "utilization", None), getattr(io, "net_up_bps", 0), getattr(io, "net_down_bps", 0)))
-        db.execute("DELETE FROM samples WHERE time < ?", (time.time()-7*86400,))
+        # 过期数据每 10 分钟清一次即可，不必每次写入都扫描
+        global _last_prune
+        if time.monotonic() - _last_prune >= 600:
+            db.execute("DELETE FROM samples WHERE time < ?", (time.time()-7*86400,))
+            _last_prune = time.monotonic()
 
 
 def record_clean(kind, result):
