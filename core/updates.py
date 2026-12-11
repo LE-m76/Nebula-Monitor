@@ -14,7 +14,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
-VERSION = "2.3.0"
+VERSION = "2.3.1"
 RELEASE_ROOT = "https://github.com/LE-m76/Nebula-Monitor/releases/"
 MAX_ASSET_BYTES = 256 * 1024**2
 

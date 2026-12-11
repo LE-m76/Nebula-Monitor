@@ -14,7 +14,7 @@ import time
 from PySide6.QtCore import Qt, QSize, QTimer
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QSizePolicy, QLabel,
+    QWidget, QVBoxLayout, QHBoxLayout, QSizePolicy, QLabel, QFrame, QBoxLayout,
 )
 from qfluentwidgets import (
     BodyLabel, CaptionLabel, StrongBodyLabel, CheckBox, PrimaryPushButton,
@@ -203,7 +203,12 @@ class _TargetRow(QWidget):
         title_row.setSpacing(8)
         self.name = BodyLabel(target.label)
         title_row.addWidget(self.name)
-        if target.irreversible:
+        muted_caption = CaptionLabel(target.category)
+        muted_caption.setTextColor(QColor(theme.TEXT_FAINT))
+        title_row.addWidget(muted_caption, 0, Qt.AlignVCenter)
+        if getattr(target, "risk", "") == "caution":
+            title_row.addWidget(StatusPill("需注意", "amber"), 0, Qt.AlignVCenter)
+        elif target.irreversible:
             title_row.addWidget(StatusPill("不可恢复", "red"), 0, Qt.AlignVCenter)
         title_row.addStretch(1)
         texts.addLayout(title_row)
@@ -308,14 +313,17 @@ class CleanPage(BasePage):
         self._disk_rows: list[_DiskRow] = []
         self._is_admin = memory_cleaner.is_admin()
 
-        cols = QHBoxLayout()
-        cols.setSpacing(16)
+        self.cols = QBoxLayout(QBoxLayout.LeftToRight)
+        self.cols.setSpacing(16)
         left = QVBoxLayout()
         left.setSpacing(16)
         left.addWidget(self._build_memory_card())
         left.addWidget(self._build_disk_card())
         left.addStretch(1)
-        cols.addLayout(left, 3)
+        self.left_w = QWidget()
+        self.left_w.setLayout(left)
+        self.left_w.setMinimumWidth(440)
+        self.cols.addWidget(self.left_w, 3)
 
         right = QVBoxLayout()
         right.setSpacing(16)
@@ -323,14 +331,44 @@ class CleanPage(BasePage):
         right.addWidget(self._build_space_card())
         right.addWidget(self._build_safety_card())
         right.addStretch(1)
-        right_w = QWidget()
-        right_w.setLayout(right)
-        right_w.setMinimumWidth(290)
-        right_w.setMaximumWidth(380)
-        cols.addWidget(right_w, 0)
-        self.vbox.addLayout(cols)
+        self.right_w = QWidget()
+        self.right_w.setLayout(right)
+        self.right_w.setMinimumWidth(300)
+        self.right_w.setMaximumWidth(400)
+        self.right_w.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Preferred)
+        self.cols.addWidget(self.right_w, 0)
+        self.vbox.addLayout(self.cols)
+        self._wide = True
 
         self._refresh_areas()
+
+    # ------------------------------------------------------------ 自适应
+    def _relayout(self, force: bool = False) -> None:
+        """窄窗口时右列（磁盘空间 / 安全说明）落到下方，避免内容被裁切。"""
+        w = max(self.width(), self.viewport().width()) - 64
+        wide = w >= 1000
+        if wide == self._wide and not force:
+            return
+        self._wide = wide
+        if wide:
+            self.cols.setDirection(QBoxLayout.Direction.LeftToRight)
+            self.right_w.setMinimumWidth(300)
+            self.right_w.setMaximumWidth(400)
+            self.right_w.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Preferred)
+        else:
+            self.cols.setDirection(QBoxLayout.Direction.TopToBottom)
+            self.right_w.setMinimumWidth(0)
+            self.right_w.setMaximumWidth(16777215)
+            self.right_w.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self.cols.invalidate()
+
+    def resizeEvent(self, e) -> None:  # noqa: N802
+        super().resizeEvent(e)
+        self._relayout()
+
+    def showEvent(self, e) -> None:  # noqa: N802
+        super().showEvent(e)
+        self._relayout(force=True)
 
     # ------------------------------------------------------------ 构建
     def _build_memory_card(self) -> Card:
@@ -451,6 +489,27 @@ class CleanPage(BasePage):
         pl.addWidget(self.prog_text)
         self.prog_w.hide()
         card.body.addWidget(self.prog_w)
+
+        # 清理结果条（保留到下一次清理，方便回看释放了多少）
+        self.result_w = QFrame()
+        self.result_w.setObjectName("cleanResult")
+        self.result_w.setStyleSheet(
+            f"#cleanResult {{ background: {theme.color('GREEN_SOFT')}; border-radius: 8px; }}")
+        rl = QHBoxLayout(self.result_w)
+        rl.setContentsMargins(12, 10, 12, 10)
+        rl.setSpacing(10)
+        self.result_icon = IconWidget(FIF.COMPLETED)
+        self.result_icon.setFixedSize(18, 18)
+        rl.addWidget(self.result_icon, 0, Qt.AlignVCenter)
+        rcol = QVBoxLayout()
+        rcol.setSpacing(1)
+        self.result_title = StrongBodyLabel("")
+        rcol.addWidget(self.result_title)
+        self.result_sub = muted(ElidedCaption(""))
+        rcol.addWidget(self.result_sub)
+        rl.addLayout(rcol, 1)
+        self.result_w.hide()
+        card.body.addWidget(self.result_w)
 
         card.body.addWidget(hline())
         foot = QHBoxLayout()
@@ -678,7 +737,7 @@ class CleanPage(BasePage):
                              self._on_check_changed)
             row.set_ratio(t.size_bytes / max_size)
             default = self._check_state.get(
-                t.key, bool(getattr(self.cfg, f"disk_{t.key}", not t.irreversible)))
+                t.key, bool(getattr(self.cfg, f"disk_{t.key}", t.default_on)))
             row.check.blockSignals(True)
             row.check.setChecked(default and row.check.isEnabled())
             row.check.blockSignals(False)
@@ -740,8 +799,11 @@ class CleanPage(BasePage):
         content = (f"将清理 {len(selected)} 项（{names}），预计释放约 {total}。\n"
                    "只删除临时与缓存文件，被占用或无权限的文件会自动跳过。")
         if any(t.irreversible for t in selected):
-            content += ("\n\n注意：已勾选「回收站」：清空后其中的文件将被永久删除，"
+            content += ("\n\n注意：已勾选「回收站 / 旧版本 Windows 备份」：其中的文件将被永久删除，"
                         "无法恢复。")
+        caution = [t.label for t in selected if getattr(t, "risk", "") == "caution"]
+        if caution:
+            content += f"\n\n提示：{'、'.join(caution)} 会自动重建，清理后相关功能首次使用可能稍慢。"
         box = MessageBox("确认清理", content, self.window())
         box.yesButton.setText("开始清理")
         box.cancelButton.setText("取消")
@@ -786,9 +848,20 @@ class CleanPage(BasePage):
 
     def _on_clean_done(self, result: dict) -> None:
         freed = sys_stats.fmt_bytes(result.get("freed_bytes", 0))
-        text = f"已释放 {freed}，删除 {result.get('removed_files', 0)} 项"
-        if result.get("skipped_files"):
-            text += f"，跳过 {result['skipped_files']} 项（被占用或无权限）"
+        removed_n = result.get("removed_files", 0)
+        skipped_n = result.get("skipped_files", 0)
+        text = f"已释放 {freed}，删除 {removed_n} 项"
+        if skipped_n:
+            text += f"，跳过 {skipped_n} 项（被占用或无权限）"
+        self.result_title.setText(f"已释放 {freed}")
+        sub = f"删除 {removed_n} 项"
+        if skipped_n:
+            sub += f" · 跳过 {skipped_n} 项（被占用或无权限）"
+        errors = result.get("errors") or []
+        if errors:
+            sub += f" · {errors[0]}"
+        self.result_sub.set_full_text(sub)
+        self.result_w.show()
         notify(self, "success", "磁盘清理完成", text, duration=4000)
         self._finish_clean()
 

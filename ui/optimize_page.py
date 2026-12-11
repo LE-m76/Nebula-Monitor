@@ -438,6 +438,8 @@ class _TaskTile(_Tile):
         lay.addWidget(self.badge, 0, Qt.AlignLeft)
         lay.addSpacing(10)
         self.title = StrongBodyLabel(title)
+        self.title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.title.setMinimumWidth(0)
         lay.addWidget(self.title)
         lay.addSpacing(2)
         self.desc = muted(CaptionLabel(desc))
@@ -559,7 +561,10 @@ class _Metric(QWidget):
         self.sub = ElidedCaption("")
         self.sub.setTextColor(QColor(theme._LIGHT["TEXT_FAINT"]), QColor(theme._DARK["TEXT_FAINT"]))  # noqa: SLF001
         lay.addWidget(self.sub)
-        self.setMinimumWidth(104)
+        # 指标可以压缩，避免整页最小宽度被撑住（窗口变窄时只挤指标而不是裁切内容）
+        self.setMinimumWidth(84)
+        self.value.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.sub.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
 
     def set(self, value: str, unit: str = "", sub: str = "", color: str = "TEXT") -> None:
         self.value.set_value(value, unit)
@@ -712,7 +717,9 @@ class OptimizePage(BasePage):
         act.addStretch(1)
         act_w = QWidget()
         act_w.setLayout(act)
-        act_w.setFixedWidth(220)
+        act_w.setMinimumWidth(168)
+        act_w.setMaximumWidth(220)
+        act_w.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
         row.addWidget(act_w)
         card.body.addLayout(row)
         return card
@@ -895,12 +902,13 @@ class OptimizePage(BasePage):
         self._relayout()
 
     def _relayout(self, force: bool = False) -> None:
-        w = self.viewport().width() - 64
+        # 用本页宽度而不是 viewport：滚动区在初次布局时 viewport 可能还是 0
+        w = max(self.width(), self.viewport().width()) - 64
         mode = (
-            4 if w >= 900 else 2,           # 任务列数
-            w >= 900,                        # 电源 / 系统设置并排
-            5 if w >= 1180 else (3 if w >= 700 else 2),  # 工具列数
-            4 if w >= 860 else 2,           # 指标列数
+            4 if w >= 1080 else (3 if w >= 820 else 2),   # 任务列数
+            w >= 960,                                      # 电源 / 系统设置并排
+            5 if w >= 1180 else (3 if w >= 760 else 2),    # 工具列数
+            4 if w >= 820 else 2,                          # 指标列数
         )
         if mode == self._layout_mode and not force:
             return
@@ -923,8 +931,8 @@ class OptimizePage(BasePage):
         for c in range(6):
             self.metric_grid.setColumnMinimumWidth(c, 0)
         for c in range(metric_cols):
-            self.metric_grid.setColumnStretch(c, 0)
-            self.metric_grid.setColumnMinimumWidth(c, 132)
+            self.metric_grid.setColumnStretch(c, 1)
+            self.metric_grid.setColumnMinimumWidth(c, 96)
         self.metric_grid.setColumnStretch(metric_cols, 1)
         for wdg in (self.power_card, self.system_card):
             self.mid_grid.removeWidget(wdg)
@@ -966,6 +974,7 @@ class OptimizePage(BasePage):
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
+        self._relayout(force=True)
         if not self._plan_loaded:
             self._plan_loaded = True
             self._load_plan()

@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
 )
 from qfluentwidgets import (
     ComboBox, SearchLineEdit, CaptionLabel, StrongBodyLabel, BodyLabel, SegmentedWidget,
-    SimpleCardWidget, PushButton, PrimaryPushButton, SwitchButton, IndeterminateProgressBar,
+    SimpleCardWidget, PushButton, PrimaryPushButton, SwitchButton, ProgressBar,
     FluentIcon as FIF, MessageBoxBase, SubtitleLabel, qconfig, isDarkTheme,
 )
 from qfluentwidgets.components.widgets.table_view import TableItemDelegate
@@ -27,6 +27,7 @@ from core.network import shared_sampler, connections
 from core import network_tools
 from ui.feature_base import FeaturePage, table
 from ui.common import Card, StatusPill, notify
+from ui.diagnose_dialog import DiagnoseDialog
 from ui.widgets.sparkline import HistoryChart, _nice_ceil
 from ui.widgets.components import (
     ValueLabel, MiniBar, Dot, ElidedBodyLabel, ElidedCaptionLabel, ElidedStrongLabel,
@@ -745,7 +746,9 @@ class NetworkPage(FeaturePage):
             m.set("—", "尚未测速")
             metrics.addWidget(m, 1)
         speed.body.addLayout(metrics)
-        self.speed_progress = IndeterminateProgressBar(start=False)
+        self.speed_progress = ProgressBar()
+        self.speed_progress.setRange(0, 1000)
+        self.speed_progress.setValue(0)
         self.speed_progress.hide()
         speed.body.addWidget(self.speed_progress)
         self.speed_status = CaptionLabel("点击「开始测速」测量延迟与上下行带宽，测速期间请暂停大流量下载。")
@@ -771,12 +774,6 @@ class NetworkPage(FeaturePage):
         tiles.addWidget(ActionTile(FIF.ROTATE, "CHART_MEM", "续租 IPv4 地址",
                                    "向路由器重新申请 IP 地址；续租时所选网卡可能短暂断开。", self.dhcp_btn), 1)
         repair.body.addLayout(tiles)
-        self.diag_box = QWidget()
-        self.diag_rows = QVBoxLayout(self.diag_box)
-        self.diag_rows.setContentsMargins(4, 4, 4, 0)
-        self.diag_rows.setSpacing(10)
-        self.diag_box.hide()
-        repair.body.addWidget(self.diag_box)
         self.repair_status = CaptionLabel("")
         self.repair_status.setWordWrap(True)
         self.repair_status.setTextColor(*SUB_TEXT)
@@ -1060,34 +1057,13 @@ class NetworkPage(FeaturePage):
 
     # ============================================================ 诊断与修复
     def run_diagnostics(self):
-        self._set_repair_status("正在诊断，通常需要几秒钟…")
-        self._busy(self.diagnose_btn, "诊断中…", network_tools.diagnose, self._show_diag,
-                   on_error=lambda m: self._repair_failed("网络诊断失败", m))
-
-    def _show_diag(self, rows):
-        while self.diag_rows.count():
-            item = self.diag_rows.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
-        for row in rows:
-            line = QWidget()
-            h = QHBoxLayout(line)
-            h.setContentsMargins(0, 0, 0, 0)
-            h.setSpacing(10)
-            ok = row.get('ok')
-            h.addWidget(ResultMark(ok))
-            h.addWidget(BodyLabel(row['name']))
-            h.addStretch(1)
-            result = ElidedBodyLabel(str(row['result']))
-            result.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-            result.setFont(num_font(13, QFont.Weight.DemiBold))
-            h.addWidget(result, 2)
-            self.diag_rows.addWidget(line)
-        self.diag_box.show()
+        dialog = DiagnoseDialog(self.window())
+        dialog.exec()
+        rows = dialog.results()
         bad = [r['name'] for r in rows if r.get('ok') is False]
         if bad:
             self._set_repair_status("发现问题：" + "、".join(bad) + "。可尝试刷新 DNS 缓存或续租 IP 地址。", True)
-        else:
+        elif rows:
             self._set_repair_status(f"诊断完成于 {time.strftime('%H:%M')}，未发现异常。")
 
     def _repair_failed(self, title, message):
@@ -1136,16 +1112,46 @@ class NetworkPage(FeaturePage):
     # ============================================================ 测速
     def run_speed_test(self):
         self.speed_progress.show()
-        self.speed_progress.start()
+        self.speed_progress.setValue(0)
+        self.speed_pill.hide()
+        self.m_latency.set("—", "测量往返")
+        self.m_down.set("—", "等待采样")
+        self.m_up.set("—", "等待采样")
         self.speed_status.setTextColor(*SUB_TEXT)
         self.speed_status.setText("正在连接 Cloudflare…")
         w = self._busy(self.speed_btn, "测速中…", network_tools.speed_test, self._show_speed,
-                       progress=self.speed_status.setText, on_error=self._speed_failed)
+                       progress=self._on_speed_progress, on_error=self._speed_failed)
         w.finished.connect(self._speed_finished)
 
+    def _on_speed_progress(self, message: str):
+        if not message.startswith(network_tools.RATE_PREFIX):
+            self.speed_status.setText(message)
+            return
+        parts = message.split("\t")
+        if len(parts) < 4:
+            return
+        phase, raw_mbps, raw_pct = parts[1], parts[2], parts[3]
+        try:
+            mbps = float(raw_mbps or 0)
+            pct = float(raw_pct) if raw_pct else None
+        except ValueError:
+            return
+        if phase == "down":
+            self.m_down.set(f"{mbps:.1f}" if mbps < 100 else f"{mbps:.0f}",
+                            f"约 {fmt_rate(mbps * 125000)}")
+            if pct is not None:
+                self.speed_progress.setValue(100 + int(min(1.0, pct / 100) * 550))
+        elif phase == "up":
+            self.m_up.set(f"{mbps:.1f}" if mbps < 100 else f"{mbps:.0f}",
+                          f"约 {fmt_rate(mbps * 125000)}")
+            if pct is not None:
+                self.speed_progress.setValue(700 + int(min(1.0, pct / 100) * 280))
+        elif phase == "done":
+            self.speed_progress.setValue(1000)
+
     def _speed_finished(self):
-        self.speed_progress.stop()
-        self.speed_progress.hide()
+        self.speed_progress.setValue(1000)
+        QTimer.singleShot(400, self.speed_progress.hide)
 
     def _speed_failed(self, message):
         text = _strip_error(message)

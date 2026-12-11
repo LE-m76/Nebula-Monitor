@@ -43,15 +43,68 @@ def _friendly(exc, action):
     return RuntimeError(f"{action}失败：{exc}")
 
 
+RATE_PREFIX = "\x00rate"   # 测速实时速率：\x00rate\t阶段\t瞬时Mbps\t百分比\t已传字节
+
+
+def _on_rate(progress, phase, mbps, fraction, done_bytes):
+    if progress is None:
+        return
+    progress("\t".join((RATE_PREFIX, phase, f"{mbps:.2f}",
+                        "" if fraction is None else f"{fraction * 100:.1f}", str(done_bytes))))
+
+
+class _UploadReader:
+    """file-like 请求体：urllib 逐块读取，从而能实时统计已发送字节。"""
+
+    def __init__(self, total, progress, clock=time.perf_counter):
+        self.total = int(total)
+        self._progress = progress
+        self._clock = clock
+        self.sent = 0
+        self._buf = b"\0" * 65536
+        self._t0 = clock()
+        self._win_t = self._t0
+        self._win_b = 0
+        self._last = self._t0
+
+    def __len__(self):
+        return self.total
+
+    def read(self, n=-1):
+        if n is None or n < 0:
+            n = self.total - self.sent
+        size = max(0, min(n, self.total - self.sent))
+        data = b"\0" * size
+        self.sent += size
+        now = self._clock()
+        if self.progress_enabled(now):
+            inst = (self.sent - self._win_b) * 8 / max(now - self._win_t, 1e-6) / 1_000_000
+            _on_rate(self._progress, "up", inst, self.sent / self.total if self.total else None, self.sent)
+            self._win_t, self._win_b, self._last = now, self.sent, now
+        return data
+
+    def progress_enabled(self, now):
+        return now - self._last >= 0.08 and self.sent > 0
+
+    def final_mbps(self):
+        return self.total * 8 / max(self._clock() - self._t0, 1e-6) / 1_000_000
+
+
 def speed_test(*, progress=lambda message: None, opener=urlopen):
-    """返回 (HTTPS 往返毫秒, 下载 Mbps, 上传 Mbps)。"""
+    """返回 (HTTPS 往返毫秒, 下载 Mbps, 上传 Mbps)。
+
+    ``progress`` 除阶段文案外，还会收到 ``\\x00rate\\t阶段\\t瞬时Mbps\\t百分比\\t字节``
+    形式的采样行（阶段为 down / up），供界面实时刷新。
+    """
     headers = {"User-Agent": "Nebula Monitor", "Origin": SPEED_SERVER, "Cache-Control": "no-store"}
+    clock = time.perf_counter
 
     def fetch(count, limit=None):
         request = Request(f"{SPEED_SERVER}/__down?bytes={count}",
                           headers={**headers, "Accept-Encoding": "identity"})
-        start = time.perf_counter()
+        start = clock()
         received = 0
+        win_t, win_b, last = start, 0, start
         with opener(request, timeout=12) as response:
             while True:
                 chunk = response.read(min(65536, count - received + 1))
@@ -60,14 +113,19 @@ def speed_test(*, progress=lambda message: None, opener=urlopen):
                 received += len(chunk)
                 if received > count:
                     raise RuntimeError("测速服务返回的数据量异常")
-                elapsed = time.perf_counter() - start
+                now = clock()
+                if count and now - last >= 0.12:
+                    inst = (received - win_b) * 8 / max(now - win_t, 1e-6) / 1_000_000
+                    _on_rate(progress, "down", inst, received / count, received)
+                    win_t, win_b, last = now, received, now
+                elapsed = now - start
                 if limit is not None and elapsed > limit:
                     if received < 256_000:
                         raise RuntimeError("下载测速超时，网络可能过慢")
                     return received, elapsed
         if received != count:
             raise RuntimeError("测速服务返回的数据量不完整")
-        return received, max(time.perf_counter() - start, 1e-6)
+        return received, max(clock() - start, 1e-6)
 
     try:
         progress("第 1 步，共 3 步：测量 HTTPS 往返时间…")
@@ -76,12 +134,14 @@ def speed_test(*, progress=lambda message: None, opener=urlopen):
         received, seconds = fetch(DOWNLOAD_BYTES, DOWNLOAD_SECONDS)
         download = received * 8 / seconds / 1_000_000
         progress(f"第 3 步，共 3 步：上传测速数据…（下载 {download:.1f} Mbps）")
-        request = Request(f"{SPEED_SERVER}/__up", data=bytes(UPLOAD_BYTES),
-                          headers={**headers, "Content-Type": "application/octet-stream"}, method="POST")
-        start = time.perf_counter()
+        body = _UploadReader(UPLOAD_BYTES, progress)
+        request = Request(f"{SPEED_SERVER}/__up", data=body,
+                          headers={**headers, "Content-Type": "application/octet-stream",
+                                   "Content-Length": str(UPLOAD_BYTES)}, method="POST")
         with opener(request, timeout=20) as response:
             response.read(1024)
-        upload = UPLOAD_BYTES * 8 / max(time.perf_counter() - start, 1e-6) / 1_000_000
+        upload = body.final_mbps()
+        _on_rate(progress, "done", 0.0, None, 0)
     except RuntimeError:
         raise
     except (OSError, URLError, ValueError) as exc:
@@ -200,6 +260,31 @@ def diagnose():
             except FutureTimeout:
                 value = dict(name=name, result="检测超时", ok=False)
             rows.extend(value if isinstance(value, list) else [value])
+    return rows
+
+
+DIAG_STAGES = (
+    ("IPv4 默认网关", "读取本机路由表中的默认网关地址"),
+    ("网关连通性", "向默认网关发送一次 ICMP 探测"),
+    ("系统 DNS", "解析 www.microsoft.com 验证域名解析"),
+    ("互联网访问", "请求 Microsoft 连通性测试页面"),
+)
+
+
+def diagnose_stream(step=None, should_stop=None):
+    """顺序执行诊断（供弹窗逐项播放动画），每得到一条结果就回调 ``step(row)``。
+
+    ``should_stop`` 返回 True 时提前结束（用户关掉弹窗）。
+    """
+    rows = []
+    for fn in (_check_gateway, _check_dns, _check_internet):
+        if should_stop is not None and should_stop():
+            break
+        value = fn()
+        for row in (value if isinstance(value, list) else [value]):
+            rows.append(row)
+            if step is not None:
+                step(row)
     return rows
 
 

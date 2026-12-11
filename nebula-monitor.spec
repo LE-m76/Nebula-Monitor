@@ -26,6 +26,7 @@ a = Analysis(
         'ui.common',
         'ui.feature_base',
         'ui.update_dialog',
+        'ui.diagnose_dialog',
         'ui.network_page',
         'ui.device_page',
         'ui.storage_page',

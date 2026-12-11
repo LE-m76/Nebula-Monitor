@@ -722,6 +722,37 @@ class StoragePage(FeaturePage):
         nav.body.addLayout(summary)
         v.addWidget(nav)
 
+        # 扫描中提示条：已有结果时刷新子目录，不抢走浏览能力
+        self.scan_inline = Card(padding=14, spacing=10)
+        ir = QHBoxLayout()
+        ir.setSpacing(12)
+        self.inline_ring = IndeterminateProgressRing(start=False)
+        self.inline_ring.setFixedSize(26, 26)
+        self.inline_ring.setStrokeWidth(3)
+        ir.addWidget(self.inline_ring, 0, Qt.AlignVCenter)
+        icol = QVBoxLayout()
+        icol.setSpacing(1)
+        self.inline_title = BodyLabel("正在扫描")
+        icol.addWidget(self.inline_title)
+        self.inline_path = ElidedCaptionLabel("", mode=Qt.ElideMiddle)
+        self.inline_path.setTextColor(QColor("#5B6779"), QColor("#AAB4C3"))
+        icol.addWidget(self.inline_path)
+        ir.addLayout(icol, 1)
+        self.inline_stats = CaptionLabel("")
+        self.inline_stats.setTextColor(QColor("#5B6779"), QColor("#AAB4C3"))
+        ir.addWidget(self.inline_stats, 0, Qt.AlignVCenter)
+        ir.addSpacing(8)
+        self.inline_stop = PushButton(FIF.CLOSE, "停止")
+        self.inline_stop.clicked.connect(self.stop_scan)
+        ir.addWidget(self.inline_stop, 0, Qt.AlignVCenter)
+        self.scan_inline.body.addLayout(ir)
+        self.inline_bar = ProgressBar()
+        self.inline_bar.setRange(0, 1000)
+        self.inline_bar.setVisible(False)
+        self.scan_inline.body.addWidget(self.inline_bar)
+        self.scan_inline.hide()
+        v.addWidget(self.scan_inline)
+
         self.folder_card = Card("文件夹", "按大小排序 · 点击进入 · 右键更多操作")
         self.folder_list = SizeList("folder")
         self.folder_list.activated.connect(self._folder_activated)
@@ -739,16 +770,22 @@ class StoragePage(FeaturePage):
 
     # ------------------------------------------------------------ 视图切换
     def _show_view(self, name: str) -> None:
+        self._view_name = name
         self.start_view.setVisible(name == "start")
         self.scan_view.setVisible(name == "scan")
         self.result_view.setVisible(name == "result")
         self.choose_btn.setVisible(name != "scan")
+        # 扫描条只在结果视图里存在，离开结果视图就收起
+        if hasattr(self, "scan_inline"):
+            self.scan_inline.setVisible(name == "result" and self._scan_job is not None)
         if name == "start":
             if self._drives_loaded_at and time.monotonic() - self._drives_loaded_at > 20:
                 self._load_drives()
             self._add_resume_card()
+        self._set_animating(self._scan_job is not None)
 
     _drives_loaded_at = 0.0
+    _view_name = "start"
 
     def _add_resume_card(self) -> None:
         """回到起始页时，如果有上次的结果，提供「返回结果」入口（放在常用位置首位）。"""
@@ -818,7 +855,18 @@ class StoragePage(FeaturePage):
         self.scan_busy.setVisible(not expect)
         self.stop_btn.setEnabled(True)
         self.stop_btn.setText("停止扫描")
-        self._show_view("scan")
+        self.inline_stop.setEnabled(True)
+        self.inline_stop.setText("停止")
+        if self._result is not None:
+            # 已有结果：就地刷新，保留面包屑 / 后退 / 上一级，扫描条浮在顶部
+            self.inline_title.setText("正在重新扫描" if graft_node is None else "正在展开文件夹")
+            self.inline_path.setText(path)
+            self.inline_stats.setText("准备中…")
+            self.inline_bar.setVisible(bool(expect))
+            self.inline_bar.setValue(0)
+            self._show_view("result")
+        else:
+            self._show_view("scan")
         self._update_progress()
         self._set_animating(True)
         self.run(lambda: scan(path, state), self._scan_done, on_error=self._scan_failed)
@@ -829,17 +877,21 @@ class StoragePage(FeaturePage):
             self.scan_ring.start()
             if self.scan_busy.isVisible():
                 self.scan_busy.start()
+            if self.scan_inline.isVisible():
+                self.inline_ring.start()
             self._poll.start()
         else:
             self.scan_ring.stop()
             self.scan_busy.stop()
+            self.inline_ring.stop()
             self._poll.stop()
 
     def stop_scan(self) -> None:
         if self._state is not None:
             self._state.cancel.set()
-            self.stop_btn.setEnabled(False)
-            self.stop_btn.setText("正在停止…")
+            for btn in (self.stop_btn, self.inline_stop):
+                btn.setEnabled(False)
+                btn.setText("正在停止…")
 
     def _update_progress(self) -> None:
         s, job = self._state, self._scan_job
@@ -858,6 +910,11 @@ class StoragePage(FeaturePage):
             self.scan_pct.set_value(f"{permille / 10:.0f}", "%")
         else:
             self.scan_pct.set_value("", "")
+        if self.scan_inline.isVisible():
+            v2, u2 = split_bytes(s.bytes)
+            self.inline_stats.setText(f"{s.files:,} 文件 · {v2}{u2}")
+            if job["expect"]:
+                self.inline_bar.setValue(min(990, int(s.bytes * 1000 / max(1, job["expect"]))))
 
     def _scan_done(self, result) -> None:
         job, self._scan_job = self._scan_job, None
@@ -870,14 +927,21 @@ class StoragePage(FeaturePage):
                 return
             graft(node, result)
             self._show_view("result")
-            self.navigate(node, push=node is not self._current)
+            # 不强行把用户拽回被展开的文件夹：停在原处只刷新列表
+            if self._current is None:
+                self.navigate(node)
+            else:
+                self.navigate(self._current, push=False)
             return
         self._result = result
         self._result_time = datetime.now().strftime("%H:%M")
         self._history.clear()
         self._current = None
-        self._show_view("result")
-        self.navigate(result.root, push=False)
+        if self._view_name == "start":
+            self._add_resume_card()   # 用户主动离开了扫描，不抢回视图
+        else:
+            self._show_view("result")
+            self.navigate(result.root, push=False)
         if result.cancelled:
             notify(self, "warning", "扫描已停止", "显示的是已扫描的部分结果")
         else:
@@ -932,6 +996,9 @@ class StoragePage(FeaturePage):
         if node.complete:
             self.navigate(node)
         else:
+            if self._scan_job is not None:
+                notify(self, "info", "正在扫描", "等当前扫描结束后再进入该文件夹", 2500)
+                return
             self.start_scan(node.path, graft_node=node)
 
     # ------------------------------------------------------------ 渲染

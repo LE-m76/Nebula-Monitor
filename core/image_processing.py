@@ -36,6 +36,24 @@ def _watermark(im, text, scale=1.0, position="br", base_width=None):
               stroke_width=max(1, round(scale)), stroke_fill='#202832')
 
 
+_TRANSPOSE = {
+    90: Image.Transpose.ROTATE_90,
+    180: Image.Transpose.ROTATE_180,
+    270: Image.Transpose.ROTATE_270,
+}
+
+
+def _rotate(im, rotation):
+    """直角旋转用无损 transpose；只有任意角度才走 rotate 插值。"""
+    deg = rotation % 360
+    if deg == 0:
+        return im
+    op = _TRANSPOSE.get(deg)
+    if op is not None:
+        return im.transpose(op)
+    return im.rotate(deg, expand=True, resample=Image.Resampling.BICUBIC)
+
+
 def _transform(im, rotation=0, crop=(0, 0, 0, 0)):
     x, y, width, height = crop
     if width or height:
@@ -43,7 +61,7 @@ def _transform(im, rotation=0, crop=(0, 0, 0, 0)):
             raise ValueError('裁剪区域超出图片或宽高不完整')
         im = im.crop((x, y, x + width, y + height))
     if rotation:
-        im = im.rotate(rotation, expand=True)
+        im = _rotate(im, rotation)
     return im
 
 
@@ -97,7 +115,7 @@ def preview(path, rotation=0, crop=(0, 0, 0, 0), watermark='', position="br", ma
         out_w, out_h = w, h
     else:
         out_w, out_h = full_w, full_h
-    if rotation in (90, -90, 270, -270):
+    if rotation and (rotation % 360) % 180 == 90:
         out_w, out_h = out_h, out_w
     im = _transform(im, rotation, crop)
     im.thumbnail((max_side, max_side))
