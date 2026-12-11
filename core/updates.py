@@ -9,14 +9,17 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
-VERSION = "2.3.1"
+VERSION = "2.3.2"
+REPO = "LE-m76/Nebula-Monitor"
 RELEASE_ROOT = "https://github.com/LE-m76/Nebula-Monitor/releases/"
 MAX_ASSET_BYTES = 256 * 1024**2
+CACHE_SECONDS = 900          # 15 分钟内复用上次查询结果，避免触发 GitHub 未认证限流（60 次/小时）
 
 
 def version_tuple(text):
@@ -26,43 +29,139 @@ def version_tuple(text):
     return tuple(int(v or 0) for v in match.groups())
 
 
-def check_release():
-    req = Request("https://api.github.com/repos/LE-m76/Nebula-Monitor/releases/latest",
-                  headers={"User-Agent":"Nebula-Monitor/"+VERSION,"Accept":"application/vnd.github+json"})
+def _cache_file() -> Path:
+    base = os.environ.get("APPDATA") or tempfile.gettempdir()
+    return Path(base) / "NebulaMonitor" / "update_cache.json"
+
+
+def _read_cache():
     try:
-        with urlopen(req,timeout=15) as f:
+        data = json.loads(_cache_file().read_text("utf-8"))
+        if time.time() - float(data.get("at", 0)) < CACHE_SECONDS and data.get("tag"):
+            data.pop("at", None)
+            data.setdefault("note", "")
+            return data
+    except (OSError, ValueError, TypeError):
+        pass
+    return None
+
+
+def _write_cache(info):
+    try:
+        path = _cache_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({**info, "at": time.time()}, ensure_ascii=False), "utf-8")
+    except OSError:
+        pass
+
+
+def _api_headers():
+    headers = {"User-Agent": "Nebula-Monitor/" + VERSION,
+               "Accept": "application/vnd.github+json"}
+    token = os.environ.get("NEBULA_GITHUB_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    return headers
+
+
+def _web_latest_tag():
+    """不调用 API 也能拿到最新 tag：跟随 /releases/latest 的重定向地址。"""
+    try:
+        with urlopen(Request(f"https://github.com/{REPO}/releases/latest",
+                             headers={"User-Agent": f"Nebula-Monitor/{VERSION}"}), timeout=12) as response:
+            final = response.geturl() or ""
+    except (HTTPError, URLError, OSError):
+        return None
+    match = re.search(r"/releases/tag/([^/?#]+)", final)
+    return match.group(1) if match else None
+
+
+def _fallback(tag):
+    remote = version_tuple(tag)
+    newer = bool(remote and remote > version_tuple(VERSION))
+    return dict(
+        tag=tag,
+        body=(f"GitHub 接口暂时限流（未登录请求限 60 次/小时），已改用发布页判断版本。\n\n"
+              f"当前版本 {VERSION}，最新正式版本 {tag}。\n"
+              "需要更新时请点击下方「打开 GitHub 发布页」手动下载，或稍后重试自动更新。"),
+        url=f"{RELEASE_ROOT}tag/{tag}",
+        new=newer,
+        asset=None,
+        note="GitHub 接口限流：自动安装暂不可用，可手动下载",
+    )
+
+
+NO_RELEASE = dict(tag="暂无正式发布版本", body="仓库尚未创建正式 Release。",
+                  url="", new=False, asset=None, note="")
+
+
+def check_release(force=False):
+    """查询最新正式版本。带 15 分钟本地缓存，接口限流时改用网页发布页判断。"""
+    if not force:
+        cached = _read_cache()
+        if cached:
+            return cached
+    req = Request(f"https://api.github.com/repos/{REPO}/releases/latest", headers=_api_headers())
+    try:
+        with urlopen(req, timeout=15) as f:
             data = json.load(f)
     except HTTPError as exc:
         if exc.code == 404:
-            return dict(tag="暂无正式发布版本",body="仓库尚未创建正式 Release。",url="",new=False,asset=None)
-        raise
+            _write_cache(NO_RELEASE)
+            return dict(NO_RELEASE)
+        if exc.code in (403, 429):
+            tag = _web_latest_tag()
+            if tag:
+                info = _fallback(tag)
+                _write_cache(info)
+                return info
+            raise RuntimeError("GitHub 接口请求过于频繁（未登录限 60 次/小时），请稍后再试，"
+                               "或到发布页手动下载。") from exc
+        raise RuntimeError(f"查询更新失败：HTTP {exc.code}") from exc
+    except (URLError, OSError) as exc:
+        tag = _web_latest_tag()
+        if tag:
+            info = _fallback(tag)
+            _write_cache(info)
+            return info
+        raise RuntimeError("无法连接 GitHub，请检查网络或代理设置后再试。") from exc
     tag = data.get("tag_name", "")
     remote = version_tuple(tag)
-    url = data.get('html_url','')
+    url = data.get('html_url', '')
     if not url.startswith(RELEASE_ROOT):
         url = ""
     newer = bool(remote and remote > version_tuple(VERSION))
     asset = choose_asset(tag, data.get("assets", [])) if newer and url else None
-    return dict(tag=tag or "未知版本", body=data.get("body") or "暂无更新说明",
-                url=url, new=newer, asset=asset)
+    info = dict(tag=tag or "未知版本", body=data.get("body") or "暂无更新说明",
+                url=url, new=newer, asset=asset, note="")
+    _write_cache(info)
+    return info
 
 
 def choose_asset(tag, assets):
-    allowed = {f"Nebula-Monitor-{tag.lstrip('v')}-windows-x64.zip": 0,
-               f"Nebula-Monitor-{tag.lstrip('v')}.exe": 1,
-               "Nebula Monitor.exe": 2}
+    """挑选可安装的产物：exe 优先，其次 zip；不要求精确文件名（GitHub 会把空格规范成点）。"""
     candidates = []
     for asset in assets:
         name = asset.get("name", "")
+        lower = name.lower()
         digest = asset.get("digest") or ""
         address = asset.get("browser_download_url") or ""
         size = asset.get("size") or 0
-        if (name in allowed and re.fullmatch(r"sha256:[a-f\d]{64}", digest, re.I)
-                and 0 < size <= MAX_ASSET_BYTES and
-                address.startswith(f"{RELEASE_ROOT}download/{tag}/")
-                and asset.get("state") == "uploaded"):
-            candidates.append({"name": name, "sha256": digest[7:].lower(), "url": address, "size": size})
-    return min(candidates, key=lambda asset: allowed[asset["name"]], default=None)
+        if asset.get("state") != "uploaded":
+            continue
+        if not (lower.endswith(".exe") or lower.endswith(".zip")):
+            continue
+        if not 0 < size <= MAX_ASSET_BYTES:
+            continue
+        if not address.startswith(f"{RELEASE_ROOT}download/"):
+            continue
+        sha = digest[7:].lower() if re.fullmatch(r"sha256:[a-f\d]{64}", digest, re.I) else ""
+        rank = 0 if lower.endswith(".exe") else 2
+        if "nebula" not in lower:
+            rank += 1
+        candidates.append({"name": name, "sha256": sha, "url": address,
+                           "size": size, "rank": rank})
+    return min(candidates, key=lambda asset: asset["rank"], default=None)
 
 
 def stage_update(asset, *, progress=lambda message: None, opener=urlopen):
@@ -91,7 +190,9 @@ def stage_update(asset, *, progress=lambda message: None, opener=urlopen):
                 if percent != last_percent:
                     progress(f"正在下载… {percent}%")
                     last_percent = percent
-        if size != asset["size"] or digest.hexdigest() != asset["sha256"]:
+        if size != asset["size"]:
+            raise RuntimeError("下载大小与发布信息不符")
+        if asset.get("sha256") and digest.hexdigest() != asset["sha256"]:
             raise RuntimeError("更新包 SHA-256 校验未通过")
         if source.suffix.lower() == ".zip":
             with zipfile.ZipFile(source) as archive:

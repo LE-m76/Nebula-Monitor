@@ -73,9 +73,12 @@ class UpdateDialog(MessageBoxBase):
         self.notes.setPlainText(data["body"])
         self.notes.show()
         self.release_button.setVisible(bool(data["url"]))
+        note = data.get("note") or ""
         if data["new"]:
             text = f"发现新版本 {data['tag']}。"
-            if data["asset"] and updates.can_install():
+            if note:
+                text += note
+            elif data["asset"] and updates.can_install():
                 text += "安装时程序会关闭并重新启动。"
             else:
                 text += "可打开发布页下载。"
@@ -110,4 +113,14 @@ class UpdateDialog(MessageBoxBase):
         self.status.setText("校验通过，正在安装更新…")
 
     def failed(self, message):
-        self.status.setText(f"更新失败。{message}")
+        text = str(message or "").strip()
+        lowered = text.lower()
+        if "rate limit" in lowered or "403" in lowered or "429" in lowered:
+            text = "GitHub 接口暂时限流（未登录请求限 60 次/小时），请稍后再试，或到发布页手动下载。"
+        elif "HTTPError" in text:
+            text = text.replace("HTTPError: ", "").replace("HTTP Error ", "HTTP ")
+        self.status.setText(f"更新失败。{text}")
+        if not self.release_button.isVisible() and updates.RELEASE_ROOT:
+            self.release_button.setVisible(True)
+            if not self.details:
+                self.details = {"url": updates.RELEASE_ROOT + "latest"}
