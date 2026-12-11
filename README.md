@@ -13,7 +13,7 @@
 
 ## 界面预览
 
-以下为 v2.2.1 界面，设备、网络地址及采样记录采用示例数据。
+以下为 v2.3.0 界面。设备、网络地址、测速结果和采样记录采用示例数据。
 
 | 系统概览（浅色） | 系统概览（深色） |
 | --- | --- |
@@ -22,6 +22,10 @@
 | 网络监控 | 蓝牙设备 |
 | --- | --- |
 | ![网卡速率和流量](docs/screenshots/network.png) | ![设备列表和电量](docs/screenshots/devices.png) |
+
+| 网络诊断、测速与 DNS 优选 | 蓝牙设备详情 |
+| --- | --- |
+| ![网络工具](docs/screenshots/network-tools.png) | ![蓝牙连接方式、地址和电量](docs/screenshots/device-detail.png) |
 
 | 进程管理 | 历史记录 |
 | --- | --- |
@@ -35,21 +39,31 @@
 | --- | --- |
 | ![清理](docs/screenshots/clean.png) | ![优化](docs/screenshots/optimize.png) |
 
-| 实用工具 · 图片转换 | 设置 |
+| 实用工具 | 图片转换 |
 | --- | --- |
-| ![工具](docs/screenshots/tools.png) | ![设置](docs/screenshots/settings.png) |
+| ![可搜索的分组工具卡片](docs/screenshots/tools.png) | ![图片转换及输出设置](docs/screenshots/image-convert.png) |
+
+| 设置 | 检查更新 |
+| --- | --- |
+| ![设置](docs/screenshots/settings.png) | ![设置页的 GitHub 更新弹窗](docs/screenshots/update-dialog.png) |
+
+**性能浮窗**
+
+![桌面性能浮窗](docs/screenshots/floating.png)
 
 ---
 
 ## 功能
 
-### 2.3 版
+### v2.3.0
 
-- 蓝牙设备以卡片呈现。点击可查看连接方式、地址、电量和最近读取时间，驱动提供时还会显示制造商和型号。
-- 网络页分为实时流量、网络连接和网络工具。支持刷新 DNS 缓存、按网卡续租 IPv4、Cloudflare 测速和公共 DNS 排名。
-- 系统优化页可管理本机 Windows 自动更新策略。以管理员身份运行后可禁用自动更新，并恢复应用改动前的设置。
-- 实用工具按图片与文件、桌面与系统分组，每个工具都有独立操作界面。
-- 标题栏、托盘菜单与工具列表均可打开性能浮窗。设置页“检查更新”直接弹窗查询 GitHub，Windows x64 便携版可下载并校验更新包后重启安装。
+- **蓝牙设备**：卡片显示设备类别、连接方式和电量，点击查看地址、最近读取时间、制造商和型号。连接信息取决于 Windows 提供的数据。
+- **网络**：实时流量、网卡和连接列表分开展示。网络工具支持网关、DNS 和互联网诊断、刷新 DNS 缓存、指定网卡续租 IPv4、Cloudflare 测速和公共 DNS 排名。
+- **空间分析**：从磁盘或指定目录开始扫描，查看子目录占用、大文件和扫描进度。可停止扫描并查看已有结果。
+- **系统优化**：集中显示系统状态、优化项目和电源方案。管理员可以禁用 Windows 自动更新，并恢复应用更改前的策略。
+- **实用工具**：按图片与文件、桌面与系统分组，支持搜索和最近使用。图片处理可预览，批量重命名可撤销上一次操作。
+- **性能浮窗**：支持紧凑与详细布局、透明度、位置锁定和鼠标穿透。可从标题栏、托盘或工具列表打开。
+- **版本更新**：在设置页弹窗查询 GitHub Release。Windows x64 便携版可下载并校验更新包，再重启安装。
 
 ### 2.2 系列更新
 - v2.2.1 修复高 DPI 下的默认窗口尺寸。图片转换在宽窗口并排显示，窄窗口改为上下排列。
@@ -156,7 +170,8 @@ python -m venv .venv
 | --- | --- |
 | 桌面界面 | Python、PySide6（Qt 6）、PySide6-Fluent-Widgets。仪表盘和趋势图由 Qt QPainter 绘制。 |
 | 数据采集 | psutil 读取 CPU、内存、磁盘、进程和网络。nvidia-ml-py 通过 NVML 读取 NVIDIA GPU 数据。 |
-| Windows 集成 | ctypes 调用 Win32 API，winreg 管理启动项。蓝牙通过 PowerShell 查询 WinRT 设备和 PnP 电量属性，音频切换使用 Pycaw 和 comtypes 访问 Windows Core Audio。 |
+| Windows 集成 | ctypes 调用 Win32 API，winreg 管理启动项和本机更新策略。蓝牙使用 PowerShell 查询 WinRT 和 PnP，音频切换使用 Pycaw 与 comtypes 访问 Windows Core Audio。 |
+| 网络与空间分析 | socket 测量 DNS 查询往返时间，HTTPS 请求用于网络测速，os.scandir 用于可中止的目录扫描。 |
 | 本地存储 | JSON 保存设置，SQLite 保存性能和清理记录，CSV 用于导出性能数据。 |
 | 图片处理 | Pillow 负责转换、裁剪、旋转和水印。Qt QImageReader 读取缩略图。 |
 | 构建与发布 | PyInstaller 打包为单文件 EXE，GitHub Actions 从版本标签构建 Windows 发布附件。 |
@@ -185,6 +200,8 @@ nebula-monitor/
 │   ├── sys_stats.py        # CPU / 内存 / 磁盘 / 系统信息
 │   ├── gpu_stats.py        # NVML 显卡占用与显存
 │   ├── network.py          # 网卡速度与连接列表
+│   ├── network_tools.py    # 诊断、测速与 DNS 排名
+│   ├── space_scan.py       # 目录树扫描与大文件排序
 │   ├── windows_tools.py    # 蓝牙、启动项、文件占用与音频
 │   ├── records.py          # SQLite 历史与 CSV 导出
 │   ├── memory_cleaner.py   # 工作集 + 原生内存列表清理
@@ -205,6 +222,7 @@ nebula-monitor/
 │   ├── clean_page.py
 │   ├── optimize_page.py
 │   ├── utilities_page.py   # 实用工具入口
+│   ├── tools/              # 工具详情页、组件与后台服务
 │   ├── tools_page.py       # 图片转换
 │   ├── settings_page.py
 │   ├── theme.py            # 浅色 / 深色设计令牌
@@ -223,13 +241,13 @@ nebula-monitor/
 - 遵循「先扫描 → 勾选 → 确认」流程，占用中或无权限的文件自动跳过，不强删
 - 回收站、`Windows.old`、系统还原点默认不清理
 - 一键优化只做内存释放、临时文件清理、DNS 刷新、电源计划切换；不改注册表策略、不禁用服务、不结束关键进程
-- 全部数据本机处理，不上传
+- 性能与清理记录存放在本机。手动运行网络测速会传输测试数据，DNS 优选会查询公共解析服务，检查更新会连接 GitHub。
 
 ## 已知限制
 
 - GPU 占用与显存经 NVML 读取，仅支持 NVIDIA 显卡；AMD / Intel 核显只显示可用性
 - CPU 温度依赖传感器暴露，部分机型读不到时显示为不可用
-- 蓝牙设备须连接后才会显示。Windows 驱动未提供的电量会显示为“电量未知”。
+- Windows 驱动未提供的蓝牙电量显示为“电量未知”。WinRT 查询失败时，PnP 检测到的设备会标为“连接未确认”。
 - 开机自启写入当前用户 `Run` 键，无需管理员权限；不做系统级服务
 
 ## License
