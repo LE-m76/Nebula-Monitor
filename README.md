@@ -2,11 +2,9 @@
 
 轻量 Windows 系统监控与清理工具，支持 CPU、GPU、网络和蓝牙电量监控，并内置桌面与文件工具。
 
-[下载 Windows 便携版](https://github.com/LE-m76/Nebula-Monitor/releases/latest)
+[下载 Windows x64 便携版](https://github.com/LE-m76/Nebula-Monitor/releases/latest)
 
-> Python + PySide6 实现，界面基于 [PySide6-Fluent-Widgets](https://github.com/zhiyiYo/PyQt-Fluent-Widgets)（Windows 11 Fluent 风格，支持浅色 / 深色 / 跟随系统），仪表、折线、核心网格等图表为自绘，常驻右下角托盘。
-
-![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
+![Python](https://img.shields.io/badge/Python-3.12%20CI-3776AB?logo=python&logoColor=white)
 ![PySide6](https://img.shields.io/badge/PySide6-6.x-41CD52?logo=qt&logoColor=white)
 ![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0078D6?logo=windows&logoColor=white)
 ![License](https://img.shields.io/badge/License-GPLv3-blue)
@@ -15,15 +13,29 @@
 
 ## 界面预览
 
-| 系统概览 | 进程管理 |
+以下为 v2.2.1 界面，设备、网络地址及采样记录采用示例数据。
+
+| 系统概览（浅色） | 系统概览（深色） |
 | --- | --- |
-| ![概览](docs/screenshots/overview.png) | ![进程](docs/screenshots/process.png) |
+| ![浅色概览](docs/screenshots/overview.png) | ![深色概览](docs/screenshots/overview-dark.png) |
+
+| 网络监控 | 蓝牙设备 |
+| --- | --- |
+| ![网卡速率和流量](docs/screenshots/network.png) | ![设备列表和电量](docs/screenshots/devices.png) |
+
+| 进程管理 | 历史记录 |
+| --- | --- |
+| ![进程列表](docs/screenshots/process.png) | ![性能趋势与历史数据](docs/screenshots/history.png) |
+
+| 空间分析 | 启动项 |
+| --- | --- |
+| ![目录及大文件占用](docs/screenshots/storage.png) | ![开机启动项](docs/screenshots/startup.png) |
 
 | 清理 | 系统优化 |
 | --- | --- |
 | ![清理](docs/screenshots/clean.png) | ![优化](docs/screenshots/optimize.png) |
 
-| 实用工具 | 设置 |
+| 实用工具 · 图片转换 | 设置 |
 | --- | --- |
 | ![工具](docs/screenshots/tools.png) | ![设置](docs/screenshots/settings.png) |
 
@@ -31,7 +43,8 @@
 
 ## 功能
 
-### 2.2 新增
+### 2.2 系列更新
+- v2.2.1 修复高 DPI 下的默认窗口尺寸。图片转换在宽窗口并排显示，窄窗口改为上下排列。
 - 独立网络页面：分网卡实时速率、会话累计流量、网络连接搜索，双击定位进程
 - 设备页面：查询已连接的经典蓝牙 / 蓝牙 LE 设备，显示驱动可提供的电量
 - 空间分析、性能历史与 CSV 导出、清理记录、注册表启动项禁用与恢复
@@ -106,7 +119,11 @@ Windows 上逐个进程读取内存需要 `OpenProcess`，主线程做必然掉�
 
 ## 快速开始
 
-```bash
+**直接运行**：从 [GitHub Releases](https://github.com/LE-m76/Nebula-Monitor/releases/latest) 下载 Windows x64 便携包，解压后打开 EXE。升级时先从托盘退出旧版。
+
+**从源码运行**：在 Windows 上安装 Python。构建工作流使用 Python 3.12。
+
+```powershell
 git clone https://github.com/LE-m76/Nebula-Monitor.git
 cd Nebula-Monitor
 
@@ -115,17 +132,27 @@ python -m venv .venv
 .venv\Scripts\python.exe run.py
 ```
 
-依赖：`PySide6`、`PySide6-Fluent-Widgets`、`psutil`、`nvidia-ml-py`、`Pillow`、`pycaw`（含 `comtypes`）。
-
 冒烟测试（离屏渲染全部页面的浅色 / 深色截图）：
 
 ```bash
 .venv\Scripts\python.exe tools\smoke_test.py 输出目录
 ```
 
+## 技术栈
+
+| 用途 | 使用的技术 |
+| --- | --- |
+| 桌面界面 | Python、PySide6（Qt 6）、PySide6-Fluent-Widgets。仪表盘和趋势图由 Qt QPainter 绘制。 |
+| 数据采集 | psutil 读取 CPU、内存、磁盘、进程和网络。nvidia-ml-py 通过 NVML 读取 NVIDIA GPU 数据。 |
+| Windows 集成 | ctypes 调用 Win32 API，winreg 管理启动项。蓝牙通过 PowerShell 查询 WinRT 设备和 PnP 电量属性，音频切换使用 Pycaw 和 comtypes 访问 Windows Core Audio。 |
+| 本地存储 | JSON 保存设置，SQLite 保存性能和清理记录，CSV 用于导出性能数据。 |
+| 图片处理 | Pillow 负责转换、裁剪、旋转和水印。Qt QImageReader 读取缩略图。 |
+| 构建与发布 | PyInstaller 打包为单文件 EXE，GitHub Actions 从版本标签构建 Windows 发布附件。 |
+
 ## 打包为单文件 exe
 
-```bash
+```powershell
+.venv\Scripts\python.exe -m pip install pyinstaller
 .venv\Scripts\python.exe tools\build_icon.py
 .venv\Scripts\python.exe -m PyInstaller --noconfirm nebula-monitor.spec
 ```
@@ -145,6 +172,9 @@ nebula-monitor/
 │   ├── config.py           # 设置持久化（%APPDATA%\NebulaMonitor\settings.json）
 │   ├── sys_stats.py        # CPU / 内存 / 磁盘 / 系统信息
 │   ├── gpu_stats.py        # NVML 显卡占用与显存
+│   ├── network.py          # 网卡速度与连接列表
+│   ├── windows_tools.py    # 蓝牙、启动项、文件占用与音频
+│   ├── records.py          # SQLite 历史与 CSV 导出
 │   ├── memory_cleaner.py   # 工作集 + 原生内存列表清理
 │   ├── disk_cleaner.py     # 白名单扫描与清理
 │   ├── optimizer.py        # DNS / 电源计划 / 自启 / 一键优化
@@ -155,9 +185,15 @@ nebula-monitor/
 │   ├── common.py           # 页面骨架、卡片、后台任务、通知
 │   ├── overview_page.py
 │   ├── process_page.py
+│   ├── network_page.py
+│   ├── device_page.py
+│   ├── storage_page.py
+│   ├── history_page.py
+│   ├── startup_page.py
 │   ├── clean_page.py
 │   ├── optimize_page.py
-│   ├── tools_page.py
+│   ├── utilities_page.py   # 实用工具入口
+│   ├── tools_page.py       # 图片转换
 │   ├── settings_page.py
 │   ├── theme.py            # 浅色 / 深色设计令牌
 │   └── widgets/            # 仪表、历史曲线、环形图、核心网格等自绘控件
@@ -181,6 +217,7 @@ nebula-monitor/
 
 - GPU 占用与显存经 NVML 读取，仅支持 NVIDIA 显卡；AMD / Intel 核显只显示可用性
 - CPU 温度依赖传感器暴露，部分机型读不到时显示为不可用
+- 蓝牙设备须连接后才会显示。Windows 驱动未提供的电量会显示为“电量未知”。
 - 开机自启写入当前用户 `Run` 键，无需管理员权限；不做系统级服务
 
 ## License
