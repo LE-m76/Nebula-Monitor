@@ -58,8 +58,86 @@ def _ntdll():
         return None
 
 
+class _LUID(ctypes.Structure):
+    _fields_ = [("LowPart", wintypes.DWORD), ("HighPart", wintypes.LONG)]
+
+
+class _LUID_AND_ATTRIBUTES(ctypes.Structure):
+    _fields_ = [("Luid", _LUID), ("Attributes", wintypes.DWORD)]
+
+
+class _TOKEN_PRIVILEGES(ctypes.Structure):
+    _fields_ = [("PrivilegeCount", wintypes.DWORD),
+                ("Privileges", _LUID_AND_ATTRIBUTES * 1)]
+
+
+_privileges_done: set[str] = set()
+
+
+def _enable_privilege(name: str) -> bool:
+    """为当前进程令牌启用指定特权（需管理员令牌中已持有该特权）。
+
+    清理待机列表需要 SeProfileSingleProcessPrivilege，
+    清理系统文件缓存需要 SeIncreaseQuotaPrivilege；默认均为禁用状态，
+    不启用时 NtSetSystemInformation 会返回 STATUS_PRIVILEGE_NOT_HELD。
+    """
+    if name in _privileges_done:
+        return True
+    try:
+        advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        TOKEN_ADJUST_PRIVILEGES = 0x0020
+        TOKEN_QUERY = 0x0008
+        SE_PRIVILEGE_ENABLED = 0x00000002
+        token = wintypes.HANDLE()
+        if not advapi32.OpenProcessToken(
+            kernel32.GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            ctypes.byref(token),
+        ):
+            return False
+        try:
+            luid = _LUID()
+            if not advapi32.LookupPrivilegeValueW(None, name, ctypes.byref(luid)):
+                return False
+            tp = _TOKEN_PRIVILEGES()
+            tp.PrivilegeCount = 1
+            tp.Privileges[0].Luid = luid
+            tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED
+            advapi32.AdjustTokenPrivileges(
+                token, False, ctypes.byref(tp), 0, None, None
+            )
+            # ERROR_NOT_ALL_ASSIGNED = 1300：令牌里没有该特权（非管理员）
+            if ctypes.get_last_error() != 0:
+                return False
+        finally:
+            kernel32.CloseHandle(token)
+        _privileges_done.add(name)
+        return True
+    except Exception:
+        return False
+
+
+def _flush_system_file_cache() -> bool:
+    """清空系统文件缓存工作集（SetSystemFileCacheSize(-1, -1, 0)）。"""
+    if not _enable_privilege("SeIncreaseQuotaPrivilege"):
+        return False
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.SetSystemFileCacheSize.argtypes = [
+            ctypes.c_size_t, ctypes.c_size_t, wintypes.DWORD
+        ]
+        kernel32.SetSystemFileCacheSize.restype = wintypes.BOOL
+        minus_one = ctypes.c_size_t(-1).value
+        return bool(kernel32.SetSystemFileCacheSize(minus_one, minus_one, 0))
+    except Exception:
+        return False
+
+
 def _native_command(command: int) -> bool:
     """执行一条原生内存列表命令；成功返回 True。"""
+    _enable_privilege("SeProfileSingleProcessPrivilege")
     ntdll = _ntdll()
     if ntdll is None:
         return False
@@ -142,13 +220,11 @@ def clean_memory(cfg: "config.Settings | None" = None) -> dict:
     if cfg.clean_combined_list:
         areas["合并内存列表"] = _native_command(_MEMORY_COMBINE_MEMORY_LIST)
     if cfg.clean_system_cache:
-        # 系统文件缓存：待机列表清理已覆盖大部分，这里再做一次低优先级
-        areas["系统缓存"] = _native_command(
-            _MEMORY_PURGE_LOW_PRIORITY_STANDBY_LIST
-        )
+        # 系统文件缓存：独立 API，与待机列表不是同一件事
+        areas["系统缓存"] = _flush_system_file_cache()
 
     after = psutil.virtual_memory().used
-    return {
+    result = {
         "freed_bytes": max(before - after, 0),
         "processed": processed,
         "skipped": skipped,
@@ -157,3 +233,9 @@ def clean_memory(cfg: "config.Settings | None" = None) -> dict:
         "areas": areas,
         "is_admin": is_admin(),
     }
+    try:
+        from core.records import record_clean
+        record_clean("内存释放",result)
+    except (OSError, __import__('sqlite3').Error):
+        pass
+    return result

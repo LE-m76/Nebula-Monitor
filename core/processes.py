@@ -17,8 +17,8 @@ class ProcessRow:
 
 def list_processes(sort_by: str = "memory", limit: int = 20) -> list[ProcessRow]:
     rows: list[ProcessRow] = []
-    # 第一次采集以建立 CPU 占用基线
-    psutil.cpu_percent(interval=None, percpu=True)
+    # 注意：不要在这里调用 psutil.cpu_percent()——它会重置采集线程共用的
+    # 整机 / 每核 CPU 基线。进程级 cpu_percent 由 process_iter 缓存的对象各自计算。
     cores = psutil.cpu_count(logical=True) or 1
 
     for proc in psutil.process_iter(["pid", "name", "cpu_percent", "memory_info"]):

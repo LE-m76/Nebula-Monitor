@@ -154,6 +154,56 @@ def collect_disks() -> list[DiskStats]:
     return disks
 
 
+@dataclass
+class IoStats:
+    """网络与磁盘吞吐（字节/秒），由两次采样差值得出。"""
+    net_up_bps: float = 0.0
+    net_down_bps: float = 0.0
+    disk_read_bps: float = 0.0
+    disk_write_bps: float = 0.0
+    net_sent_total: int = 0
+    net_recv_total: int = 0
+
+
+_io_last: dict = {}
+
+
+def collect_io() -> IoStats:
+    """采集网络 / 磁盘吞吐速率；首次调用只建立基线，速率为 0。"""
+    now = time.monotonic()
+    stats = IoStats()
+    try:
+        net = psutil.net_io_counters()
+    except Exception:
+        net = None
+    try:
+        disk = psutil.disk_io_counters()
+    except Exception:
+        disk = None
+
+    prev = _io_last.get("t")
+    if prev is not None:
+        dt = max(now - prev, 1e-3)
+        if net is not None and _io_last.get("net") is not None:
+            p = _io_last["net"]
+            stats.net_up_bps = max(net.bytes_sent - p.bytes_sent, 0) / dt
+            stats.net_down_bps = max(net.bytes_recv - p.bytes_recv, 0) / dt
+        if disk is not None and _io_last.get("disk") is not None:
+            p = _io_last["disk"]
+            stats.disk_read_bps = max(disk.read_bytes - p.read_bytes, 0) / dt
+            stats.disk_write_bps = max(disk.write_bytes - p.write_bytes, 0) / dt
+    if net is not None:
+        stats.net_sent_total = net.bytes_sent
+        stats.net_recv_total = net.bytes_recv
+    _io_last.update({"t": now, "net": net, "disk": disk})
+    return stats
+
+
+def fmt_rate(bps: float) -> str:
+    """字节/秒 → 可读速率。"""
+    return f"{fmt_bytes(int(bps))}/s"
+
+
 def collect_system_info() -> SystemInfo:
     uname = platform.uname()
     uptime = int(time.time() - psutil.boot_time())

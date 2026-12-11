@@ -4,6 +4,7 @@ CPU/内存每轮采集；GPU 每 2 轮；磁盘每 3 轮；系统信息每 10 �
 未采集项沿用上一轮结果，保证每次发射的数据结构完整。
 """
 from __future__ import annotations
+import time
 
 from PySide6.QtCore import QThread, Signal
 
@@ -28,6 +29,7 @@ class StatsPoller(QThread):
 
     def run(self) -> None:
         tick = 0
+        last_record = 0.0
         # 首次预热：建立 CPU 采样基线
         try:
             sys_stats.collect_cpu()
@@ -39,6 +41,7 @@ class StatsPoller(QThread):
                 data = dict(self._last)
                 data["cpu"] = sys_stats.collect_cpu()
                 data["mem"] = sys_stats.collect_memory()
+                data["io"] = sys_stats.collect_io()
 
                 if tick % 2 == 0 or "gpu" not in data:
                     data["gpu"] = gpu_stats.collect_gpu()
@@ -49,6 +52,13 @@ class StatsPoller(QThread):
 
                 self._last = data
                 self.stats_ready.emit(data)
+                if time.monotonic()-last_record >= 15:
+                    from core.records import record_sample
+                    try:
+                        record_sample(data)
+                        last_record = time.monotonic()
+                    except (OSError, __import__('sqlite3').Error):
+                        pass
             except Exception:
                 pass
 

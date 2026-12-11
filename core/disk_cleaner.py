@@ -29,17 +29,44 @@ class CleanTarget:
     irreversible: bool = False
 
 
+def _chromium_profiles(user_data: str) -> list[str]:
+    """Chromium 系浏览器的全部配置目录（Default、Profile 1、Profile 2…）。"""
+    if not os.path.isdir(user_data):
+        return []
+    out = []
+    try:
+        for name in os.listdir(user_data):
+            if name == "Default" or name.startswith("Profile "):
+                full = os.path.join(user_data, name)
+                if os.path.isdir(full):
+                    out.append(full)
+    except OSError:
+        pass
+    return out
+
+
 def _browser_cache_paths() -> list[str]:
-    """返回常见浏览器缓存目录（只取 Cache，不含书签/密码/历史/登录态）。"""
+    """返回常见浏览器缓存目录（只取 Cache，不含书签/密码/历史/登录态）。
+
+    覆盖 Edge / Chrome 的所有配置（多账号）以及 Firefox 的 cache2 目录，
+    这些目录里只有网页资源缓存，删除后浏览器会按需重新下载。
+    """
     local = os.environ.get("LOCALAPPDATA", "")
-    candidates = [
-        # Edge
-        os.path.join(local, "Microsoft", "Edge", "User Data", "Default", "Cache"),
-        os.path.join(local, "Microsoft", "Edge", "User Data", "Default", "Code Cache"),
-        # Chrome
-        os.path.join(local, "Google", "Chrome", "User Data", "Default", "Cache"),
-        os.path.join(local, "Google", "Chrome", "User Data", "Default", "Code Cache"),
-    ]
+    candidates: list[str] = []
+    for user_data in (
+        os.path.join(local, "Microsoft", "Edge", "User Data"),
+        os.path.join(local, "Google", "Chrome", "User Data"),
+    ):
+        for profile in _chromium_profiles(user_data):
+            candidates.append(os.path.join(profile, "Cache"))
+            candidates.append(os.path.join(profile, "Code Cache"))
+    ff_root = os.path.join(local, "Mozilla", "Firefox", "Profiles")
+    if os.path.isdir(ff_root):
+        try:
+            for name in os.listdir(ff_root):
+                candidates.append(os.path.join(ff_root, name, "cache2"))
+        except OSError:
+            pass
     return [p for p in candidates if os.path.isdir(p)]
 
 
@@ -75,7 +102,7 @@ def build_targets() -> list[CleanTarget]:
             label="浏览器缓存",
             category="缓存",
             paths=_browser_cache_paths(),
-            description="Chrome/Edge 网页缓存，不含书签、密码与历史记录",
+            description="Edge / Chrome / Firefox 网页缓存，不含书签、密码与历史记录",
         ),
         CleanTarget(
             key="windows_update",
@@ -134,10 +161,18 @@ def _dir_size(path: str) -> tuple[int, int]:
     return total, count
 
 
-def scan() -> list[CleanTarget]:
-    """只读扫描所有白名单项的大小与文件数。"""
+def scan(keys=None, progress=None) -> list[CleanTarget]:
+    """只读扫描白名单项的大小与文件数。
+
+    keys：只扫描这些 key（None 表示全部）；progress(str)：每项开始前回调显示名。
+    """
     targets = build_targets()
+    if keys is not None:
+        wanted = set(keys)
+        targets = [t for t in targets if t.key in wanted]
     for t in targets:
+        if progress is not None:
+            progress(t.label)
         if t.key == "recycle_bin":
             t.size_bytes, t.file_count = _recycle_bin_size()
             continue
@@ -271,3 +306,37 @@ def clean_target(target: CleanTarget) -> dict:
         "skipped_files": skipped,
         "errors": errors[:20],
     }
+
+
+def clean_targets(targets: list[CleanTarget], progress=None) -> dict:
+    """依次清理多个目标并汇总结果。
+
+    progress(str)：每项开始前回调 ``"序号\t总数\t显示名"``（序号从 1 开始），
+    便于界面显示逐项进度。单项失败不影响其它项。
+    返回 {freed_bytes, removed_files, skipped_files, errors, items:[{key,label,...}]}
+    """
+    total = len(targets)
+    summary = {"freed_bytes": 0, "removed_files": 0, "skipped_files": 0,
+               "errors": [], "items": []}
+    for i, t in enumerate(targets, 1):
+        if progress is not None:
+            progress(f"{i}\t{total}\t{t.label}")
+        try:
+            res = clean_target(t)
+        except Exception as exc:  # noqa: BLE001
+            res = {"freed_bytes": 0, "removed_files": 0, "skipped_files": 0,
+                   "errors": [f"{t.label}: {exc.__class__.__name__}"]}
+        summary["freed_bytes"] += res["freed_bytes"]
+        summary["removed_files"] += res["removed_files"]
+        summary["skipped_files"] += res["skipped_files"]
+        summary["errors"].extend(res["errors"])
+        summary["items"].append({"key": t.key, "label": t.label, **res})
+    if progress is not None:
+        progress(f"{total}\t{total}\t完成")
+    summary["errors"] = summary["errors"][:20]
+    try:
+        from core.records import record_clean
+        record_clean("磁盘清理",summary)
+    except (OSError, __import__('sqlite3').Error):
+        pass
+    return summary

@@ -1,27 +1,28 @@
-"""主窗口：图标导航栏、顶栏、页面栈、托盘常驻与性能门控。"""
+"""主窗口：Fluent 风格侧边导航、标题栏状态区、托盘常驻、告警与自动清理。"""
 from __future__ import annotations
 
 import os
 import sys
+import time
 
-from PySide6.QtCore import Qt, QTimer, QEvent, QSize
-from PySide6.QtGui import QAction, QIcon
+from PySide6.QtCore import Qt, QTimer, QEvent, QRect, QSize
+from PySide6.QtGui import QAction, QIcon, QColor
 from PySide6.QtWidgets import (
-    QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, QPushButton, QToolButton,
-    QStackedWidget, QSystemTrayIcon, QMenu, QApplication, QLabel, QMessageBox,
+    QWidget, QVBoxLayout, QHBoxLayout, QSystemTrayIcon, QApplication,
+)
+from qfluentwidgets import (
+    FluentWindow, NavigationItemPosition, FluentIcon as FIF, RoundMenu, Action,
+    TransparentToolButton, PillPushButton, CaptionLabel, setTheme, Theme,
+    setThemeColor, qconfig, isDarkTheme, ToolTipFilter, ToolTipPosition,
+    SystemThemeListener,
 )
 
-from ui import theme
-from ui.widgets import make_icon
-from workers.poller import StatsPoller
 from core.config import get_settings
 from core import memory_cleaner
-from .overview_page import OverviewPage
-from .process_page import ProcessPage
-from .clean_page import CleanPage
-from .optimize_page import OptimizePage
-from .tools_page import ToolsPage
-from .settings_page import SettingsPage
+from core.sys_stats import fmt_bytes
+from workers.poller import StatsPoller
+from ui import theme
+from ui.common import TaskWorker, notify
 
 
 def resource_path(relative: str) -> str:
@@ -32,50 +33,117 @@ def resource_path(relative: str) -> str:
     return os.path.join(root, relative)
 
 
-NAV = [
-    ("overview", "概览", "系统概览", "实时查看 CPU、显卡、内存与磁盘状态"),
-    ("process", "进程", "进程管理", "查看资源占用，搜索并结束进程"),
-    ("clean", "清理", "清理", "释放内存，清理临时与缓存文件"),
-    ("optimize", "优化", "系统优化", "一键优化与电源计划管理"),
-    ("tools", "工具", "实用工具", "图片格式批量转换"),
-    ("settings", "设置", "设置", "采集、托盘、清理与界面偏好"),
+# (objectName, 图标, 导航文字, 页面类的导入路径)
+PAGES = [
+    ("overview", FIF.HOME, "系统概览", "ui.overview_page:OverviewPage"),
+    ("process", FIF.APPLICATION, "进程管理", "ui.process_page:ProcessPage"),
+    ("network", FIF.WIFI, "网络", "ui.network_page:NetworkPage"),
+    ("devices", FIF.BLUETOOTH, "设备", "ui.device_page:DevicePage"),
+    ("storage", FIF.FOLDER, "空间分析", "ui.storage_page:StoragePage"),
+    ("history", FIF.HISTORY, "历史记录", "ui.history_page:HistoryPage"),
+    ("startup", FIF.POWER_BUTTON, "启动项", "ui.startup_page:StartupPage"),
+    ("clean", FIF.BROOM, "清理", "ui.clean_page:CleanPage"),
+    ("optimize", FIF.SPEED_HIGH, "系统优化", "ui.optimize_page:OptimizePage"),
+    ("tools", FIF.DEVELOPER_TOOLS, "实用工具", "ui.utilities_page:UtilitiesPage"),
+    ("settings", FIF.SETTING, "设置", "ui.settings_page:SettingsPage"),
 ]
 
 
-class MainWindow(QMainWindow):
+def apply_theme_mode(mode: str) -> None:
+    setTheme({"light": Theme.LIGHT, "dark": Theme.DARK}.get(mode, Theme.AUTO),
+             save=False, lazy=True)
+
+
+class LazyPage(QWidget):
+    """占位容器：第一次显示时才导入并构造真实页面，降低启动成本。"""
+
+    def __init__(self, name: str, target: str, on_created=None, parent=None):
+        super().__init__(parent)
+        self.setObjectName(name)
+        self._target = target
+        self._on_created = on_created
+        self.page = None
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+
+    def ensure(self):
+        if self.page is None:
+            module, cls = self._target.split(":")
+            mod = __import__(module, fromlist=[cls])
+            self.page = getattr(mod, cls)()
+            self.layout().addWidget(self.page)
+            if self._on_created:
+                self._on_created(self.page)
+        return self.page
+
+    def showEvent(self, event) -> None:
+        self.ensure()
+        super().showEvent(event)
+
+
+class LiveChip(QWidget):
+    """标题栏上的采集状态：绿点 + 「实时 · 1.5s」/ 琥珀色「已暂停」。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(6)
+        self.dot = CaptionLabel("●")
+        self.text = CaptionLabel("实时")
+        lay.addWidget(self.dot)
+        lay.addWidget(self.text)
+        self.set_state(True, 1500)
+
+    def set_state(self, live: bool, interval_ms: int) -> None:
+        if live:
+            c = QColor("#16A34A")
+            self.text.setText(f"实时 · {interval_ms / 1000:.1f}s")
+        else:
+            c = QColor("#D97706")
+            self.text.setText("已暂停")
+        self.dot.setTextColor(c, c)
+        self.text.setTextColor(c, c)
+
+
+class MainWindow(FluentWindow):
     def __init__(self):
         super().__init__()
         self.cfg = get_settings()
+        self._paused = False
+        self._theme_listener = None
+        self._quitting = False
+        self._last_auto_clean = 0.0
+        self._alert_last: dict[str, float] = {}
+        self._alert_since: dict[str, float] = {}
+        self.floating = None
+        self._workers: list[TaskWorker] = []
+        self._last_data: dict | None = None
+
         self.setWindowTitle("Nebula Monitor · 星云监控")
         self.setWindowIcon(QIcon(resource_path(os.path.join("assets", "app.ico"))))
-        self.resize(1180, 780)
-        self.setMinimumSize(1000, 680)
+        # ---- 页面 ----
+        self.lazy: list[LazyPage] = []
+        for i, (name, icon, text, target) in enumerate(PAGES):
+            lp = LazyPage(name, target, on_created=self._on_page_created)
+            self.lazy.append(lp)
+            pos = (NavigationItemPosition.BOTTOM if name == "settings"
+                   else NavigationItemPosition.TOP)
+            self.addSubInterface(lp, icon, text, pos)
+        self.navigationInterface.addItem(
+            routeKey="theme_toggle",
+            icon=FIF.CONSTRACT,
+            text="切换深色 / 浅色",
+            onClick=self._toggle_theme,
+            selectable=False,
+            position=NavigationItemPosition.BOTTOM,
+        )
+        self.navigationInterface.setExpandWidth(200)
+        self.stackedWidget.currentChanged.connect(self._on_page_changed)
 
-        self._paused = False
-        self._tick = 0
+        self._build_titlebar_tools()
 
-        central = QWidget()
-        self.setCentralWidget(central)
-        root = QHBoxLayout(central)
-        root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(0)
-
-        root.addWidget(self._build_rail())
-
-        right = QWidget()
-        right_lay = QVBoxLayout(right)
-        right_lay.setContentsMargins(0, 0, 0, 0)
-        right_lay.setSpacing(0)
-        right_lay.addWidget(self._build_topbar())
-
-        self.stack = QStackedWidget()
-        self.overview = OverviewPage()
-        # 其余页面按需创建：只打开概览时不必付出全部构造成本
-        self.pages: list = [self.overview, None, None, None, None, None]
-        self.stack.addWidget(self.overview)
-        right_lay.addWidget(self.stack, 1)
-        root.addWidget(right, 1)
-
+        # ---- 采集 ----
         self.poller = StatsPoller(interval_ms=self.cfg.refresh_ms)
         self.poller.stats_ready.connect(self._on_stats)
         self.poller.start()
@@ -84,293 +152,326 @@ class MainWindow(QMainWindow):
         self._init_tray()
         self._apply_settings()
 
-        idx = self.cfg.last_page
-        self._switch_page(idx if 0 <= idx < len(self.pages) else 0)
+        # 主题变化时重绘所有自绘控件
+        qconfig.themeChanged.connect(self._repaint_all)
+        self._sync_theme_listener()
 
-        if self.cfg.start_minimized:
-            self.hide()
+        old_routes = ('overview','process','clean','optimize','tools','settings')
+        route = self.cfg.last_route or old_routes[min(self.cfg.last_page,5)]
+        idx = next((i for i,p in enumerate(PAGES) if p[0]==route),0)
+        self.switchTo(self.lazy[idx])
+        self.lazy[idx].ensure()
+        self._fit_initial_geometry()
 
-    # ---------- 页面 ----------
-    _PAGE_CLASSES = (ProcessPage, CleanPage, OptimizePage, ToolsPage, SettingsPage)
+    # ================================================================ 布局
+    def _fit_initial_geometry(self) -> None:
+        screen = self.screen()
+        if screen is None:
+            screen = QApplication.primaryScreen()
+        if screen is None:
+            return
+        available = screen.availableGeometry()
+        # Qt reports logical pixels here. Keep both the requested size and the
+        # minimum inside the work area so Windows accepts the first geometry.
+        width = min(1240, max(1, available.width() - 32))
+        height = min(820, max(1, available.height() - 32))
+        self.setMinimumSize(min(960, width), min(540, height))
+        geometry = QRect(0, 0, width, height)
+        geometry.moveCenter(available.center())
+        self.setGeometry(geometry)
 
-    def _page_at(self, idx: int):
-        page = self.pages[idx]
-        if page is None:
-            page = self._PAGE_CLASSES[idx - 1]()
-            self.pages[idx] = page
-            self.stack.insertWidget(idx, page)
-            if idx == 5:
-                page.on_changed = self._apply_settings
-        return page
+    def _build_titlebar_tools(self) -> None:
+        box = QWidget()
+        lay = QHBoxLayout(box)
+        lay.setContentsMargins(0, 0, 12, 0)
+        lay.setSpacing(6)
 
-    # ---------- 导航栏 ----------
-    def _build_rail(self) -> QWidget:
-        rail = QWidget()
-        rail.setObjectName("Rail")
-        rail.setFixedWidth(86)
-        lay = QVBoxLayout(rail)
-        lay.setContentsMargins(9, 16, 9, 14)
-        lay.setSpacing(4)
-
-        logo = QLabel()
-        logo.setPixmap(
-            QIcon(resource_path(os.path.join("assets", "app.png")))
-            .pixmap(QSize(34, 34))
-        )
-        logo.setAlignment(Qt.AlignCenter)
-        logo.setStyleSheet("background: transparent; padding: 2px 0 12px;")
-        lay.addWidget(logo)
-
-        self.nav_buttons: list[QToolButton] = []
-        for i, (icon, short, _title, _sub) in enumerate(NAV):
-            btn = QToolButton()
-            btn.setObjectName("RailItem")
-            btn.setCheckable(True)
-            btn.setAutoExclusive(True)
-            btn.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
-            btn.setIcon(make_icon(icon, theme.RAIL_TEXT, 24))
-            btn.setIconSize(QSize(22, 22))
-            btn.setText(short)
-            btn.setFixedHeight(60)
-            btn.setCursor(Qt.PointingHandCursor)
-            btn.clicked.connect(lambda _=False, k=i: self._switch_page(k))
-            lay.addWidget(btn)
-            self.nav_buttons.append(btn)
-
-        lay.addStretch(1)
-
-        ver = QLabel("v2.0")
-        ver.setAlignment(Qt.AlignCenter)
-        ver.setStyleSheet(
-            f"color:#4A5768; font-size:10px; background:transparent;"
-        )
-        lay.addWidget(ver)
-        return rail
-
-    # ---------- 顶栏 ----------
-    def _build_topbar(self) -> QWidget:
-        bar = QWidget()
-        bar.setFixedHeight(74)
-        bar.setStyleSheet(
-            f"background:{theme.BG}; border-bottom:1px solid {theme.BORDER};"
-        )
-        lay = QHBoxLayout(bar)
-        lay.setContentsMargins(22, 12, 22, 10)
-        lay.setSpacing(10)
-
-        box = QVBoxLayout()
-        box.setSpacing(2)
-        self.title = QLabel("系统概览")
-        self.title.setObjectName("PageTitle")
-        self.title.setStyleSheet("background: transparent;")
-        self.subtitle = QLabel("")
-        self.subtitle.setObjectName("PageSub")
-        self.subtitle.setStyleSheet("background: transparent;")
-        box.addWidget(self.title)
-        box.addWidget(self.subtitle)
-        lay.addLayout(box)
-        lay.addStretch(1)
-
-        self.live = QLabel("● 实时")
-        self.live.setStyleSheet(
-            f"color:{theme.GREEN}; font-size:11.5px; font-weight:700;"
-            "background: transparent;"
-        )
+        self.live = LiveChip()
         lay.addWidget(self.live)
 
-        self.pause_btn = QPushButton()
-        self.pause_btn.setObjectName("Ghost")
-        self.pause_btn.setIcon(make_icon("pause", theme.TEXT_SUB, 18))
+        self.pause_btn = TransparentToolButton(FIF.PAUSE)
+        self.pause_btn.setFixedSize(32, 32)
         self.pause_btn.setToolTip("暂停 / 继续采集")
-        self.pause_btn.setFixedSize(34, 34)
+        self.pause_btn.installEventFilter(ToolTipFilter(self.pause_btn, 300,
+                                                        ToolTipPosition.BOTTOM))
         self.pause_btn.clicked.connect(self._toggle_pause)
         lay.addWidget(self.pause_btn)
 
-        self.quick_clean = QPushButton("快速清理内存")
-        self.quick_clean.clicked.connect(self._quick_clean)
-        lay.addWidget(self.quick_clean)
+        floating_btn = TransparentToolButton(FIF.PIN)
+        floating_btn.setToolTip("显示 / 隐藏性能悬浮窗")
+        floating_btn.clicked.connect(self.toggle_floating)
+        lay.addWidget(floating_btn)
 
-        self.toast = QLabel("")
-        self.toast.setStyleSheet(
-            f"background:{theme.GREEN_SOFT}; color:{theme.GREEN}; border-radius:9px;"
-            "padding:5px 10px; font-size:11.5px; font-weight:700;"
-        )
-        self.toast.hide()
-        lay.addWidget(self.toast)
-        self._toast_timer = QTimer(self)
-        self._toast_timer.setSingleShot(True)
-        self._toast_timer.timeout.connect(self.toast.hide)
-        return bar
+        self.quick_btn = PillPushButton(FIF.BROOM, "释放内存")
+        self.quick_btn.setCheckable(False)
+        self.quick_btn.setToolTip("立即执行一次内存释放（不结束进程）")
+        self.quick_btn.installEventFilter(ToolTipFilter(self.quick_btn, 300,
+                                                        ToolTipPosition.BOTTOM))
+        self.quick_btn.clicked.connect(self._quick_clean)
+        lay.addWidget(self.quick_btn)
 
-    # ---------- 页面 ----------
-    def _switch_page(self, idx: int) -> None:
-        self.nav_buttons[idx].setChecked(True)
-        self._page_at(idx)
-        self.stack.setCurrentIndex(idx)
-        icon, _short, title, sub = NAV[idx]
-        self.title.setText(title)
-        self.subtitle.setText(sub)
-        # 选中项图标提亮
-        for i, btn in enumerate(self.nav_buttons):
-            color = "#FFFFFF" if i == idx else theme.RAIL_TEXT
-            btn.setIcon(make_icon(NAV[i][0], color, 24))
+        # 窗口按钮在 hBoxLayout 末尾的子布局里，插到它前面
+        tb = self.titleBar
+        tb.hBoxLayout.insertWidget(tb.hBoxLayout.count() - 1, box, 0, Qt.AlignVCenter)
 
-        # 进程 / 清理页在各自 showEvent 中异步加载，避免切页卡顿
-        self.cfg.last_page = idx
-        self.cfg.save()
+    def _on_page_created(self, page) -> None:
+        name = page.objectName()
+        if hasattr(page, "on_changed"):           # 设置页
+            page.on_changed = self._apply_settings
+        if hasattr(page, "set_animated"):
+            page.set_animated(self.cfg.animations)
+        if hasattr(page, "set_history"):
+            page.set_history(self.cfg.history_points)
+        if self._last_data is not None and hasattr(page, "update_data"):
+            page.update_data(self._last_data)
+        _ = name
 
-    # ---------- 数据 ----------
+    def _on_page_changed(self, idx: int) -> None:
+        if 0 <= idx < len(PAGES):
+            self.cfg.last_page = idx
+            self.cfg.last_route = PAGES[idx][0]
+            self.cfg.save()
+
+    def page(self, name: str):
+        for lp in self.lazy:
+            if lp.objectName() == name:
+                return lp.page
+        return None
+
+    def goto(self, name: str) -> None:
+        for lp in self.lazy:
+            if lp.objectName() == name:
+                self.switchTo(lp)
+                lp.ensure()
+                return
+
+    def toggle_floating(self):
+        if self.floating is None:
+            from ui.desktop_tools import FloatingMonitor
+            self.floating = FloatingMonitor()
+            self.floating.navigate.connect(self._floating_goto)
+            if self._last_data:
+                self.floating.update_data(self._last_data)
+        self.floating.setVisible(not self.floating.isVisible())
+
+    def _floating_goto(self,name):
+        self._show_window()
+        self.goto(name)
+
+    def _repaint_all(self, *_):
+        for w in self.findChildren(QWidget):
+            w.update()
+
+    # ================================================================ 数据
     def _on_stats(self, data: dict) -> None:
         if self._paused:
             return
+        self._last_data = data
+        if self.floating is not None and self.floating.isVisible():
+            self.floating.update_data(data)
 
-        # 托盘提示始终更新（成本极低）
         if self.tray is not None:
-            disk = data["disks"][0].percent if data["disks"] else 0
+            disk = data["disks"][0].percent if data.get("disks") else 0
             self.tray.setToolTip(
                 f"Nebula Monitor\nCPU {data['cpu'].percent:.0f}%　"
                 f"内存 {data['mem'].percent:.0f}%　磁盘 {disk:.0f}%"
             )
 
-        hidden = not self.isVisible()
-        if hidden and self.cfg.pause_when_hidden:
-            return
+        self._check_alerts(data)
+        self._maybe_auto_clean(data["mem"].percent)
 
-        # 概览始终更新（控件复用，成本极低），保证曲线连续不分页丢失
-        self.overview.update_data(data)
-        if self.stack.currentIndex() in (0, 2):
-            clean = self.pages[2]
-            if clean is not None:
-                clean.refresh_memory(
-                    data["mem"].percent,
-                    data["mem"].used_bytes,
-                    data["mem"].total_bytes,
+        if not self.isVisible() and self.cfg.pause_when_hidden:
+            return
+        # 概览需要连续曲线：一旦创建就始终喂数据；其它页只在可见时更新
+        current = self.stackedWidget.currentWidget()
+        for lp in self.lazy:
+            if lp.page is None or not hasattr(lp.page, "update_data"):
+                continue
+            if lp.objectName() == "overview" or lp is current:
+                lp.page.update_data(data)
+
+    def _check_alerts(self, data: dict) -> None:
+        if not self.cfg.alert_enabled or self.tray is None:
+            self._alert_since.clear()
+            return
+        now = time.monotonic()
+        checks = [
+            ("cpu", "CPU", data["cpu"].percent, self.cfg.alert_cpu),
+            ("mem", "内存", data["mem"].percent, self.cfg.alert_mem),
+        ]
+        sysdisk = next((d for d in data.get("disks", [])
+                        if d.mount.upper().startswith(os.environ.get("SYSTEMDRIVE", "C:").upper())),
+                       None)
+        if sysdisk is not None:
+            checks.append(("disk", f"系统盘 {sysdisk.mount}", sysdisk.percent,
+                           self.cfg.alert_disk))
+        for key, label, value, limit in checks:
+            if value < limit:
+                self._alert_since.pop(key,None)
+                continue
+            since = self._alert_since.setdefault(key,now)
+            if now-since >= self.cfg.alert_duration and now - self._alert_last.get(key, -1e9) >= self.cfg.alert_cooldown:
+                self._alert_last[key] = now
+                self.tray.showMessage(
+                    "Nebula Monitor · 资源告警",
+                    f"{label} 占用 {value:.0f}%，已超过阈值 {limit}%。",
+                    QSystemTrayIcon.Warning, 4000,
                 )
 
-        # 自动内存清理
-        mem_percent = data["mem"].percent
-        if (self.cfg.auto_clean_memory
-                and mem_percent >= self.cfg.auto_clean_threshold
-                and self._tick % 8 == 0):
-            try:
-                memory_cleaner.clean_memory(self.cfg)
-                if self.cfg.auto_clean_notify and self.tray is not None:
-                    self.tray.showMessage(
-                        "Nebula Monitor",
-                        f"内存占用达 {mem_percent:.0f}%，已自动清理。",
-                        QSystemTrayIcon.Information, 2000,
-                    )
-            except Exception:
-                pass
-        self._tick += 1
+    def _maybe_auto_clean(self, mem_percent: float) -> None:
+        if not self.cfg.auto_clean_memory:
+            return
+        if mem_percent < self.cfg.auto_clean_threshold:
+            return
+        if time.monotonic() - self._last_auto_clean < 120:
+            return
+        self._last_auto_clean = time.monotonic()
+        self._run_memory_clean(auto=True, percent=mem_percent)
 
+    # ================================================================ 操作
     def _toggle_pause(self) -> None:
         self._paused = not self._paused
-        self.pause_btn.setIcon(
-            make_icon("play" if self._paused else "pause", theme.TEXT_SUB, 18)
-        )
-        if self._paused:
-            self.live.setText("● 已暂停")
-            self.live.setStyleSheet(
-                f"color:{theme.AMBER}; font-size:11.5px; font-weight:700;"
-                "background: transparent;"
-            )
-        else:
-            self.live.setText("● 实时")
-            self.live.setStyleSheet(
-                f"color:{theme.GREEN}; font-size:11.5px; font-weight:700;"
-                "background: transparent;"
-            )
+        self.pause_btn.setIcon(FIF.PLAY if self._paused else FIF.PAUSE)
+        self.live.set_state(not self._paused, self.cfg.refresh_ms)
+        if self.tray is not None:
+            self.act_pause.setText("继续监控" if self._paused else "暂停监控")
 
-    def _show_toast(self, text: str) -> None:
-        self.toast.setText(text)
-        self.toast.show()
-        self._toast_timer.start(2600)
+    def _sync_theme_listener(self) -> None:
+        """「跟随系统」时监听 Windows 主题变化，其它模式停掉监听线程。"""
+        listener = getattr(self, "_theme_listener", None)
+        if self.cfg.theme_mode == "auto":
+            if listener is None:
+                try:
+                    self._theme_listener = SystemThemeListener(self)
+                    self._theme_listener.start()
+                except Exception:
+                    self._theme_listener = None
+        elif listener is not None:
+            listener.terminate()
+            listener.wait(500)
+            self._theme_listener = None
+
+    def _toggle_theme(self) -> None:
+        self.cfg.theme_mode = "light" if isDarkTheme() else "dark"
+        self.cfg.save()
+        self._sync_theme_listener()
+        apply_theme_mode(self.cfg.theme_mode)
+        settings = self.page("settings")
+        if settings is not None and hasattr(settings, "load_values"):
+            settings.load_values()
 
     def _quick_clean(self) -> None:
-        try:
-            result = memory_cleaner.clean_memory(self.cfg)
-            text = f"已释放内存 {result['freed_bytes'] / 1048576:.0f} MB"
-        except Exception as exc:  # noqa: BLE001
-            text = f"清理失败：{exc.__class__.__name__}"
-        if self.tray is not None and self.cfg.show_tray_notification:
-            self.tray.showMessage("Nebula Monitor", text,
-                                  QSystemTrayIcon.Information, 1800)
-        if self.isVisible():
-            self._show_toast(text)
+        self._run_memory_clean(auto=False)
 
-    # ---------- 设置 ----------
+    def _run_memory_clean(self, auto: bool, percent: float = 0.0) -> None:
+        if any(w.isRunning() for w in self._workers):
+            return
+        self.quick_btn.setEnabled(False)
+        self.quick_btn.setText("释放中…")
+        w = TaskWorker(memory_cleaner.clean_memory, self.cfg)
+        w.done.connect(lambda r: self._on_clean_done(r, auto, percent))
+        w.failed.connect(lambda msg: self._on_clean_done(None, auto, percent, msg))
+        w.finished.connect(lambda: self._workers.remove(w) if w in self._workers else None)
+        self._workers.append(w)
+        w.start()
+
+    def _on_clean_done(self, result, auto: bool, percent: float, err: str = "") -> None:
+        self.quick_btn.setEnabled(True)
+        self.quick_btn.setText("释放内存")
+        if result is None:
+            text = f"清理失败：{err}"
+            kind = "error"
+        else:
+            text = f"已释放 {fmt_bytes(result['freed_bytes'])}"
+            if not result.get("is_admin"):
+                text += "（非管理员，仅裁剪工作集）"
+            kind = "success"
+        if auto:
+            if self.cfg.auto_clean_notify and self.tray is not None:
+                self.tray.showMessage(
+                    "Nebula Monitor",
+                    f"内存占用达 {percent:.0f}%，已自动清理：{text}",
+                    QSystemTrayIcon.Information, 2500,
+                )
+            return
+        if self.isVisible():
+            notify(self, kind, "内存释放", text)
+        elif self.tray is not None and self.cfg.show_tray_notification:
+            self.tray.showMessage("Nebula Monitor", text,
+                                  QSystemTrayIcon.Information, 2000)
+        clean = self.page("clean")
+        if clean is not None and hasattr(clean, "on_external_clean") and result:
+            clean.on_external_clean(result)
+
+    # ================================================================ 设置
     def _apply_settings(self) -> None:
         self.cfg = get_settings()
-        QApplication.instance().setStyleSheet(
-            theme.build_qss(self.cfg.accent, self.cfg.compact)
-        )
+        setThemeColor(QColor(self.cfg.accent), save=False, lazy=True)
+        apply_theme_mode(self.cfg.theme_mode)
+        self._sync_theme_listener()
+        try:
+            self.setMicaEffectEnabled(self.cfg.mica_effect)
+        except Exception:
+            pass
         self.setWindowOpacity(self.cfg.window_opacity / 100.0)
         self.poller.set_interval(self.cfg.refresh_ms)
-        self.overview.set_animated(self.cfg.animations)
-        for sp in (self.overview.cpu_spark, self.overview.gpu_spark):
-            sp.set_capacity(self.cfg.history_points)
-        self.live.setText(
-            f"● 实时 · {self.cfg.refresh_ms / 1000:.1f}s"
-            if not self._paused else "● 已暂停"
-        )
+        self.live.set_state(not self._paused, self.cfg.refresh_ms)
+        for lp in self.lazy:
+            if lp.page is None:
+                continue
+            if hasattr(lp.page, "set_animated"):
+                lp.page.set_animated(self.cfg.animations)
+            if hasattr(lp.page, "set_history"):
+                lp.page.set_history(self.cfg.history_points)
         if self.tray is not None:
-            if self.cfg.tray_show:
-                self.tray.show()
-            else:
-                self.tray.hide()
+            self.tray.setVisible(self.cfg.tray_show)
+        self._repaint_all()
 
-    # ---------- 托盘 ----------
+    # ================================================================ 托盘
     def _init_tray(self) -> None:
         try:
             if not QSystemTrayIcon.isSystemTrayAvailable():
-                self.tray = None
                 return
             self.tray = QSystemTrayIcon(self)
             self.tray.setIcon(QIcon(resource_path(os.path.join("assets", "app.ico"))))
             self.tray.setToolTip("Nebula Monitor")
 
-            menu = QMenu()
-            act_show = QAction("显示主窗口", self)
-            act_show.triggered.connect(self._show_window)
-            act_clean = QAction("快速清理内存", self)
-            act_clean.triggered.connect(self._quick_clean)
-            act_pause = QAction("暂停监控", self)
-            act_pause.triggered.connect(self._toggle_pause)
-            act_quit = QAction("退出", self)
-            act_quit.triggered.connect(self._quit)
-            menu.addAction(act_show)
-            menu.addAction(act_clean)
-            menu.addAction(act_pause)
+            menu = RoundMenu(parent=self)
+            menu.addAction(Action(FIF.HOME, "显示主窗口", triggered=self._show_window))
+            menu.addAction(Action(FIF.BROOM, "立即释放内存", triggered=self._quick_clean))
+            self.act_pause = Action(FIF.PAUSE, "暂停监控", triggered=self._toggle_pause)
+            menu.addAction(self.act_pause)
             menu.addSeparator()
-            menu.addAction(act_quit)
-            self.tray.setContextMenu(menu)
+            menu.addAction(Action(FIF.CLOSE, "退出", triggered=self._quit))
+            self._tray_menu = menu
             self.tray.activated.connect(self._tray_activated)
-
-            if self.cfg.tray_show:
-                self.tray.show()
+            self.tray.setVisible(self.cfg.tray_show)
         except Exception:
             self.tray = None
 
     def _tray_activated(self, reason) -> None:
-        if reason == QSystemTrayIcon.DoubleClick:
+        if reason == QSystemTrayIcon.Context:
+            from PySide6.QtGui import QCursor
+            self._tray_menu.exec(QCursor.pos())
+        elif reason == QSystemTrayIcon.DoubleClick:
             self._show_window()
-        elif reason == QSystemTrayIcon.Trigger and self.cfg.tray_click_toggle:
-            if self.isVisible():
+        elif reason == QSystemTrayIcon.Trigger:
+            if self.cfg.tray_click_toggle and self.isVisible() and not self.isMinimized():
                 self.hide()
             else:
                 self._show_window()
-        elif reason == QSystemTrayIcon.Trigger:
-            self._show_window()
 
     def _show_window(self) -> None:
-        self.showNormal()
+        if self.isMinimized():
+            self.showNormal()
+        else:
+            self.show()
         self.raise_()
         self.activateWindow()
 
     def changeEvent(self, event) -> None:
         if event.type() == QEvent.Type.WindowStateChange and self.isMinimized():
-            if self.cfg.minimize_to_tray and self.tray is not None:
+            if self.cfg.minimize_to_tray and self.tray is not None and self.tray.isVisible():
                 QTimer.singleShot(0, self._hide_with_notice)
         super().changeEvent(event)
 
@@ -383,16 +484,53 @@ class MainWindow(QMainWindow):
             )
 
     def closeEvent(self, event) -> None:
-        if self.cfg.close_to_tray and self.tray is not None and self.tray.isVisible():
+        if (not self._quitting and self.cfg.close_to_tray
+                and self.tray is not None and self.tray.isVisible()):
             event.ignore()
             self._hide_with_notice()
         else:
+            event.accept()
             self._quit()
 
     def _quit(self) -> None:
+        # Keep the event loop alive while cancellable jobs wind down. Never destroy running QThreads.
+        from ui.feature_base import FeaturePage
+        for page in self.findChildren(FeaturePage):
+            if hasattr(page,'cancel'):
+                page.cancel.set()
+        for widget in self.findChildren(QWidget):
+            cancel = getattr(widget,'_cancel',None)
+            if hasattr(cancel,'set'):
+                cancel.set()
+        for lp in self.lazy:
+            if lp.page is not None and hasattr(lp.page,'shutdown'):
+                lp.page.shutdown()
+        running = [w for w in self.findChildren(__import__('PySide6.QtCore',fromlist=['QThread']).QThread)
+                   if w.isRunning() and w is not getattr(self,'_theme_listener',None)]
+        # Workers without a Qt parent are held by their page's lists.
+        from PySide6.QtCore import QThread
+        for widget in [self,*self.findChildren(QWidget)]:
+            for name in ('_tasks','_workers','_detail_workers'):
+                running.extend(w for w in getattr(widget,name,[]) if isinstance(w,QThread) and w.isRunning())
+            w = getattr(widget,'_worker',None)
+            if isinstance(w,QThread) and w.isRunning():
+                running.append(w)
+        self.poller.stop()
+        if running or self.poller.isRunning():
+            self.hide()
+            QTimer.singleShot(300,self._quit)
+            return
+        self._quitting = True
+        if self.floating is not None:
+            self.floating.close()
         try:
             self.poller.stop()
-            self.poller.wait(1200)
+            self.poller.wait(1500)
+            for w in list(self._workers):
+                w.wait(3000)
+            if self._theme_listener is not None:
+                self._theme_listener.terminate()
+                self._theme_listener.wait(1000)
         finally:
             if self.tray is not None:
                 self.tray.hide()

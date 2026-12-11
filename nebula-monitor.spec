@@ -2,6 +2,7 @@
 # 打包命令：pyinstaller nebula-monitor.spec
 
 # -*- mode: python ; coding: utf-8 -*-
+from PyInstaller.utils.hooks import collect_submodules
 
 block_cipher = None
 
@@ -22,6 +23,21 @@ a = Analysis(
         'ui.tools_page',
         'ui.settings_page',
         'ui.theme',
+        'ui.common',
+        'ui.feature_base',
+        'ui.network_page',
+        'ui.device_page',
+        'ui.storage_page',
+        'ui.history_page',
+        'ui.startup_page',
+        'ui.utilities_page',
+        'ui.desktop_tools',
+        'core.network',
+        'core.records',
+        'core.windows_tools',
+        'core.updates',
+        'core.file_tools',
+        'core.image_processing',
         'ui.widgets.radial_gauge',
         'ui.widgets.sparkline',
         'ui.widgets.donut_chart',
@@ -49,7 +65,10 @@ a = Analysis(
         'PIL.TiffImagePlugin',
         'PIL.GifImagePlugin',
         'PIL.IcoImagePlugin',
-    ],
+        'PySide6.QtSvg',
+        'PySide6.QtXml',
+        'PySide6.QtNetwork',
+    ] + collect_submodules('qfluentwidgets') + collect_submodules('qframelesswindow') + collect_submodules('pycaw') + collect_submodules('comtypes', filter=lambda name: '.test' not in name),
     hookspath=[],
     runtime_hooks=[],
     excludes=[
@@ -61,7 +80,7 @@ a = Analysis(
         'PySide6.QtMultimedia', 'PySide6.QtMultimediaWidgets',
         'PySide6.QtOpenGL', 'PySide6.QtOpenGLWidgets',
         'PySide6.QtNetworkAuth', 'PySide6.QtDBus', 'PySide6.QtDesigner',
-        'PySide6.QtHelp', 'PySide6.QtUiTools', 'PySide6.QtSvgWidgets',
+        'PySide6.QtHelp', 'PySide6.QtUiTools',
         'PySide6.QtBluetooth', 'PySide6.QtPositioning', 'PySide6.QtSerialPort',
         'tkinter', 'unittest', 'pydoc', 'doctest', 'pytest',
     ],

@@ -18,6 +18,9 @@ FORMATS = {
     "TIFF": {"ext": ".tiff", "pillow": "TIFF", "lossy": False},
 }
 
+# 支持写入 EXIF 的输出格式
+EXIF_FORMATS = {"JPEG", "WEBP", "PNG", "TIFF"}
+
 
 @dataclass
 class ConvertResult:
@@ -71,8 +74,14 @@ def convert_one(
     quality: int = 88,
     max_side: int = 0,
     overwrite_dir: bool = True,
+    keep_exif: bool = False,
 ) -> ConvertResult:
-    """转换单张图片。max_side>0 时按长边等比缩放。"""
+    """转换单张图片。max_side>0 时按长边等比缩放。
+
+    永不覆盖：目标重名（包括与源文件同名）时自动追加 ``_1``、``_2`` 序号。
+    keep_exif=True 时保留拍摄信息（JPEG / WEBP / PNG / TIFF）；方向已按 EXIF
+    旋转到位，写回时会去掉方向标记，避免二次旋转。
+    """
     res = ConvertResult(src=src)
     try:
         from PIL import Image, ImageOps
@@ -89,6 +98,13 @@ def convert_one(
         res.before = os.path.getsize(src)
         with Image.open(src) as im:
             im = ImageOps.exif_transpose(im)
+            exif = None
+            if keep_exif and spec["pillow"] in EXIF_FORMATS:
+                try:
+                    exif = im.getexif()  # 旋转后的副本，方向标记已失效
+                    exif.pop(0x0112, None)  # Orientation
+                except Exception:  # noqa: BLE001
+                    exif = None
             if max_side and max(im.size) > max_side:
                 im.thumbnail((max_side, max_side), Image.LANCZOS)
 
@@ -117,10 +133,34 @@ def convert_one(
             if spec["pillow"] == "TIFF":
                 save_kw["compression"] = "tiff_lzw"
 
+            if exif:
+                save_kw["exif"] = exif.tobytes()
+
             im.save(dst, spec["pillow"], **save_kw)
             res.dst = dst
             res.after = os.path.getsize(dst)
             res.ok = True
     except Exception as exc:  # noqa: BLE001
-        res.error = exc.__class__.__name__
+        res.error = _describe_error(exc)
     return res
+
+
+def _describe_error(exc: Exception) -> str:
+    """把异常翻译成简短的中文原因（界面展示用）。"""
+    name = exc.__class__.__name__
+    if name == "UnidentifiedImageError":
+        return "无法识别的图片"
+    if isinstance(exc, PermissionError):
+        return "没有写入权限"
+    if isinstance(exc, FileNotFoundError):
+        return "文件不存在"
+    if isinstance(exc, MemoryError) or name == "DecompressionBombError":
+        return "图片过大"
+    if isinstance(exc, OSError):
+        return "读写失败"
+    return name
+
+
+def is_lossy(fmt: str) -> bool:
+    spec = FORMATS.get(fmt.upper())
+    return bool(spec and spec["lossy"])

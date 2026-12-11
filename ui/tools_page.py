@@ -1,377 +1,839 @@
-"""工具页：图片格式批量转换（PNG/JPG/WEBP/BMP/TIFF）。"""
+"""实用工具页：图片格式批量转换（PNG / JPEG / WEBP / BMP / TIFF）。
+
+- 左侧：拖放区（虚线圆角框，点击选择）→ 添加文件后切换为文件列表
+  （缩略图 / 文件名 / 大小 / 状态 / 移除）。
+- 右侧：输出设置（格式、质量、长边限制、子文件夹、EXIF、输出位置）与开始按钮。
+- 转换在 ``TaskWorker`` 后台线程逐张执行，逐行更新状态；原文件永不覆盖。
+"""
 from __future__ import annotations
 
 import os
+import threading
 
-from PySide6.QtCore import Qt, QThread, Signal
-from PySide6.QtGui import QPainter, QColor, QFont
+from PySide6.QtCore import Qt, QRectF, QSize, QUrl, QEvent, Signal
+from PySide6.QtGui import (
+    QColor, QDesktopServices, QIcon, QImage, QImageReader, QPainter, QPen,
+    QPixmap,
+)
 from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QComboBox,
-    QSlider, QSpinBox, QListWidget, QFileDialog, QMessageBox, QLineEdit,
-    QScrollArea, QFrame, QAbstractSpinBox,
+    QAbstractItemView, QBoxLayout, QButtonGroup, QFileDialog, QHBoxLayout, QHeaderView,
+    QSizePolicy, QStackedWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+)
+from qfluentwidgets import (
+    BodyLabel, CaptionLabel, FluentIcon as FIF, IconWidget, InfoBar,
+    InfoBarPosition, PrimaryPushButton, ProgressBar, PushButton, RadioButton,
+    SegmentedWidget, Slider, SpinBox, StrongBodyLabel, SubtitleLabel,
+    SwitchButton, IndicatorPosition, TableWidget, TransparentPushButton,
+    TransparentToolButton, isDarkTheme, qconfig,
 )
 
 from ui import theme
-from ui.widgets import make_card, card_header, MiniBar, badge, ToggleSwitch
+from ui.common import BasePage, Card, StatusPill, TaskWorker, hline, notify
 from core import image_convert
 from core.config import get_settings
 
+THUMB = 32
+FORMAT_NOTES = {
+    "PNG": "无损压缩，支持透明，适合截图与图标",
+    "JPEG": "有损压缩，体积小，适合照片；透明区域填充白色",
+    "WEBP": "有损压缩，体积最小，支持透明，现代浏览器通用",
+    "BMP": "无压缩位图，体积最大，仅用于兼容旧软件",
+    "TIFF": "LZW 无损压缩，适合印刷与归档",
+}
+INPUT_FILTER = "图片文件 (*.png *.jpg *.jpeg *.webp *.bmp *.gif *.tif *.tiff *.ico)"
 
-class _ImageList(QListWidget):
-    """空列表时绘制提示文字，并接收文件拖放。"""
 
-    dropped = Signal(list)
+# ================================================================ 工具函数
+def fmt_size(n: int) -> str:
+    """统一的体积格式：数字 + 空格 + 单位。"""
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 ** 2:
+        return f"{n / 1024:.0f} KB"
+    if n < 1024 ** 3:
+        return f"{n / 1024 ** 2:.1f} MB"
+    return f"{n / 1024 ** 3:.2f} GB"
+
+
+def load_thumbs(paths: list[str]) -> list[tuple[str, QImage]]:
+    """后台线程：用 QImageReader 按缩略尺寸解码（QImage 可跨线程）。"""
+    out = []
+    for p in paths:
+        try:
+            reader = QImageReader(p)
+            reader.setAutoTransform(True)
+            size = reader.size()
+            if size.isValid() and max(size.width(), size.height()) > THUMB * 2:
+                reader.setScaledSize(size.scaled(THUMB * 2, THUMB * 2, Qt.KeepAspectRatio))
+            img = reader.read()
+            if not img.isNull():
+                out.append((p, img))
+        except Exception:  # noqa: BLE001
+            pass
+    return out
+
+
+def square_icon(img: QImage) -> QIcon:
+    """把缩略图居中裁成圆角方块。"""
+    dpr = 2
+    side = THUMB * dpr
+    pm = QPixmap(side, side)
+    pm.fill(Qt.transparent)
+    scaled = img.scaled(side, side, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    p.setRenderHint(QPainter.SmoothPixmapTransform)
+    from PySide6.QtGui import QPainterPath
+    path = QPainterPath()
+    path.addRoundedRect(QRectF(0, 0, side, side), 6 * dpr, 6 * dpr)
+    p.setClipPath(path)
+    p.drawImage((side - scaled.width()) // 2, (side - scaled.height()) // 2, scaled)
+    p.end()
+    pm.setDevicePixelRatio(dpr)
+    return QIcon(pm)
+
+
+class ElidedLabel(CaptionLabel):
+    """单行文字，放不下时中间省略为 …，完整内容放进 tooltip。"""
+
+    def __init__(self, text: str = "", parent=None):
+        super().__init__(parent)
+        self._full = text
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.setMinimumWidth(1)
+        self._apply()
+
+    def setText(self, text: str) -> None:  # noqa: N802
+        self._full = text
+        self._apply()
+
+    def full_text(self) -> str:
+        return self._full
+
+    def resizeEvent(self, e) -> None:
+        super().resizeEvent(e)
+        self._apply()
+
+    def _apply(self) -> None:
+        shown = self.fontMetrics().elidedText(self._full, Qt.ElideMiddle, max(self.width(), 10))
+        super().setText(shown)
+        self.setToolTip(self._full if shown != self._full else "")
+
+
+# ================================================================ 拖放区
+class DropZone(QWidget):
+    """虚线圆角框：图标 + 主提示 + 说明 + 两个选择按钮；整块可点击。"""
+
+    clicked = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setAcceptDrops(True)
-        self.setDragDropMode(QListWidget.DropOnly)
-        self.setWordWrap(False)
+        self._hover = False
+        self._drag = False
+        self.setMinimumHeight(256)
+        self.setCursor(Qt.PointingHandCursor)
+        qconfig.themeChanged.connect(self.update)
 
-    def dragEnterEvent(self, event) -> None:
-        if event.mimeData().hasUrls():
-            event.acceptProposedAction()
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(24, 24, 24, 24)
+        lay.setSpacing(0)
+        lay.addStretch(1)
+        icon = IconWidget(FIF.PHOTO, self)
+        icon.setFixedSize(44, 44)
+        lay.addWidget(icon, 0, Qt.AlignHCenter)
+        lay.addSpacing(16)
+        title = SubtitleLabel("拖入图片或文件夹", self)
+        title.setAlignment(Qt.AlignCenter)
+        lay.addWidget(title, 0, Qt.AlignHCenter)
+        lay.addSpacing(6)
+        sub = BodyLabel("或点击此处选择图片", self)
+        sub.setTextColor(QColor("#5B6779"), QColor("#AAB4C3"))
+        sub.setAlignment(Qt.AlignCenter)
+        lay.addWidget(sub, 0, Qt.AlignHCenter)
+        lay.addSpacing(18)
+        btns = QHBoxLayout()
+        btns.setSpacing(8)
+        btns.addStretch(1)
+        self.files_btn = PrimaryPushButton(FIF.PHOTO, "选择图片", self)
+        self.dir_btn = PushButton(FIF.FOLDER_ADD, "选择文件夹", self)
+        btns.addWidget(self.files_btn)
+        btns.addWidget(self.dir_btn)
+        btns.addStretch(1)
+        lay.addLayout(btns)
+        lay.addSpacing(18)
+        fmt = CaptionLabel("支持 PNG、JPG、WEBP、BMP、GIF、TIFF、ICO", self)
+        fmt.setTextColor(QColor("#8F9BAD"), QColor("#7D8797"))
+        fmt.setAlignment(Qt.AlignCenter)
+        lay.addWidget(fmt, 0, Qt.AlignHCenter)
+        lay.addStretch(1)
+
+    def set_drag_active(self, on: bool) -> None:
+        self._drag = on
+        self.update()
+
+    def enterEvent(self, e) -> None:
+        self._hover = True
+        self.update()
+        super().enterEvent(e)
+
+    def leaveEvent(self, e) -> None:
+        self._hover = False
+        self.update()
+        super().leaveEvent(e)
+
+    def mouseReleaseEvent(self, e) -> None:
+        if e.button() == Qt.LeftButton and self.rect().contains(e.position().toPoint()):
+            self.clicked.emit()
+        super().mouseReleaseEvent(e)
+
+    def paintEvent(self, _e) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        active = self._drag or self._hover
+        accent = QColor(theme.accent())
+        if active:
+            fill = QColor(accent)
+            fill.setAlpha(26 if isDarkTheme() else 16)
         else:
-            super().dragEnterEvent(event)
-
-    def dragMoveEvent(self, event) -> None:
-        if event.mimeData().hasUrls():
-            event.acceptProposedAction()
-        else:
-            super().dragMoveEvent(event)
-
-    def dropEvent(self, event) -> None:
-        paths = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()]
-        if paths:
-            event.acceptProposedAction()
-            self.dropped.emit(paths)
-
-    def paintEvent(self, event) -> None:
-        super().paintEvent(event)
-        if self.count():
-            return
-        p = QPainter(self.viewport())
-        p.setRenderHint(QPainter.Antialiasing, True)
-        r = self.viewport().rect()
-        f = QFont(self.font())
-        f.setPointSizeF(10.0)
-        p.setFont(f)
-        p.setPen(QColor(theme.TEXT_FAINT))
-        p.drawText(
-            r.adjusted(0, -20, 0, -20),
-            Qt.AlignCenter,
-            "把图片或文件夹拖到这里\n也可以点击上方按钮选择",
-        )
+            fill = QColor(255, 255, 255, 8) if isDarkTheme() else QColor(0, 0, 0, 6)
+        pen = QPen(accent if active else QColor(theme.BORDER_STRONG), 1.6)
+        pen.setStyle(Qt.CustomDashLine)
+        pen.setDashPattern([5, 4])
+        p.setPen(pen)
+        p.setBrush(fill)
+        p.drawRoundedRect(r, 10, 10)
         p.end()
 
 
-class _ConvertWorker(QThread):
-    progress = Signal(int, int, str)
-    done = Signal(list)
+# ================================================================ 页面
+class ImageConversionPanel(QWidget):
+    COLS = ("文件", "大小", "结果", "状态", "")
 
-    def __init__(self, files: list[str], fmt: str, quality: int,
-                 max_side: int, out_dir: str, parent=None):
-        super().__init__(parent)
-        self._files = files
-        self._fmt = fmt
-        self._quality = quality
-        self._max_side = max_side
-        self._out_dir = out_dir
-
-    def run(self) -> None:
-        results = []
-        total = len(self._files)
-        for i, src in enumerate(self._files):
-            self.progress.emit(i, total, os.path.basename(src))
-            results.append(image_convert.convert_one(
-                src, self._out_dir, self._fmt, self._quality, self._max_side
-            ))
-        self.done.emit(results)
-
-
-class ToolsPage(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.cfg = get_settings()
-        self._files: list[str] = []
-        self._worker = None
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        cfg = get_settings()
+        self._loading = True
+        self._fmt = "WEBP"
+        self._out_dir = ""
+        # files: {"path", "size", "status", "detail", "dst"}
+        self._files: list[dict] = []
+        self._index: dict[str, int] = {}
+        self._thumbs: dict[str, QIcon] = {}
+        self._workers: list[TaskWorker] = []
+        self._job: TaskWorker | None = None
+        self._cancel = threading.Event()
+        self._live: list = []
+        self._custom_dir = cfg.convert_dir
 
-        scroll = QScrollArea(self)
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.addWidget(scroll)
-        inner = QWidget()
-        scroll.setWidget(inner)
+        self.columns = QBoxLayout(QBoxLayout.TopToBottom, self)
+        self.columns.setContentsMargins(0, 0, 0, 0)
+        self.columns.setSpacing(16)
+        self.source_card = self._build_source()
+        self.options_card = self._build_options()
+        self.columns.addWidget(self.source_card, 1, Qt.AlignTop)
+        self.columns.addWidget(self.options_card, 0, Qt.AlignTop)
 
-        root = QVBoxLayout(inner)
-        root.setContentsMargins(22, 18, 22, 22)
-        root.setSpacing(14)
+        self.setAcceptDrops(True)
+        self.installEventFilter(self)
+        qconfig.themeChanged.connect(self._recolor_status)
 
-        cols = QHBoxLayout()
-        cols.setSpacing(14)
+        self._load_options()
+        self._refresh_state()
 
-        # ---------- 来源 ----------
-        left, left_lay = make_card()
-        head = QHBoxLayout()
-        head.addWidget(card_header("待转换图片"))
-        head.addStretch(1)
-        self.count_badge = badge("0 张", theme.PRIMARY, theme.PRIMARY_SOFT)
-        head.addWidget(self.count_badge)
-        left_lay.addLayout(head)
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        # Leave space for the file table and its action buttons before using two columns.
+        width = event.size().width()
+        if width >= 880:
+            self.columns.setDirection(QBoxLayout.LeftToRight)
+            self.options_card.setFixedWidth(min(392, max(300, width // 3)))
+        else:
+            self.columns.setDirection(QBoxLayout.TopToBottom)
+            self.options_card.setMinimumWidth(0)
+            self.options_card.setMaximumWidth(16777215)
 
-        btns = QHBoxLayout()
-        add_files = QPushButton("选择图片")
-        add_files.clicked.connect(self._pick_files)
-        add_dir = QPushButton("选择文件夹")
-        add_dir.clicked.connect(self._pick_dir)
-        clear = QPushButton("清空")
-        clear.setObjectName("Ghost")
-        clear.clicked.connect(self._clear)
-        btns.addWidget(add_files)
-        btns.addWidget(add_dir)
-        btns.addStretch(1)
-        btns.addWidget(clear)
-        left_lay.addLayout(btns)
+    # ------------------------------------------------------------ 来源卡片
+    def _build_source(self) -> QWidget:
+        card = Card("待转换图片", icon=FIF.PHOTO)
+        self.count_pill = StatusPill("0 张", "gray")
+        card.head.insertWidget(card.head.indexOf(card.hint_label) + 1, self.count_pill)
+        self.add_btn = PushButton(FIF.ADD, "添加图片")
+        self.add_btn.clicked.connect(self._pick_files)
+        self.add_dir_btn = PushButton(FIF.FOLDER_ADD, "添加文件夹")
+        self.add_dir_btn.clicked.connect(self._pick_dir)
+        self.clear_btn = TransparentPushButton(FIF.DELETE, "清空")
+        self.clear_btn.clicked.connect(self._clear)
+        for b in (self.add_btn, self.add_dir_btn, self.clear_btn):
+            card.head_right.addWidget(b)
 
-        self.list = _ImageList()
-        self.list.dropped.connect(self._add_paths)
-        self.list.setMinimumHeight(260)
-        self.list.setStyleSheet(
-            f"QListWidget {{ background:{theme.CARD_ALT}; border:1px solid {theme.BORDER};"
-            f" border-radius:10px; padding:6px; }}"
-            f"QListWidget::item {{ padding:5px 6px; border-radius:6px; }}"
-            f"QListWidget::item:selected {{ background:{theme.PRIMARY_SOFT}; color:{theme.TEXT}; }}"
-        )
-        left_lay.addWidget(self.list, 1)
-        cols.addWidget(left, 1)
+        self.stack = QStackedWidget()
+        self.drop = DropZone()
+        self.drop.clicked.connect(self._pick_files)
+        self.drop.files_btn.clicked.connect(self._pick_files)
+        self.drop.dir_btn.clicked.connect(self._pick_dir)
+        self.stack.addWidget(self.drop)
 
-        # ---------- 参数 ----------
-        right, right_lay = make_card()
-        right.setMaximumWidth(380)
-        right_lay.addWidget(card_header("输出设置"))
+        self.table = TableWidget()
+        self.table.setColumnCount(len(self.COLS))
+        self.table.setHorizontalHeaderLabels(self.COLS)
+        self.table.verticalHeader().hide()
+        self.table.setBorderVisible(True)
+        self.table.setBorderRadius(8)
+        self.table.setWordWrap(False)
+        self.table.setTextElideMode(Qt.ElideMiddle)
+        self.table.setIconSize(QSize(THUMB, THUMB))
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.table.verticalHeader().setDefaultSectionSize(48)
+        self.table.setMinimumHeight(260)
+        hh = self.table.horizontalHeader()
+        hh.setSectionResizeMode(0, QHeaderView.Stretch)
+        for col, w in ((1, 84), (2, 136), (3, 76), (4, 44)):
+            hh.setSectionResizeMode(col, QHeaderView.Fixed)
+            self.table.setColumnWidth(col, w)
+        hh.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        for col in (1, 2):
+            self.table.horizontalHeaderItem(col).setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.table.installEventFilter(self)
+        self.stack.addWidget(self.table)
+        card.body.addWidget(self.stack, 1)
 
-        fmt_row = QHBoxLayout()
-        fmt_row.addWidget(self._label("目标格式"))
-        fmt_row.addStretch(1)
-        self.fmt_combo = QComboBox()
-        for name in image_convert.FORMATS:
-            self.fmt_combo.addItem(name, name)
-        self.fmt_combo.setCurrentText(self.cfg.convert_format)
-        self.fmt_combo.currentIndexChanged.connect(self._sync_lossy)
-        fmt_row.addWidget(self.fmt_combo)
-        right_lay.addLayout(fmt_row)
+        self.list_hint = CaptionLabel("可继续拖入文件；选中后按 Delete 键移除")
+        self.list_hint.setTextColor(QColor("#8F9BAD"), QColor("#7D8797"))
+        card.body.addWidget(self.list_hint)
+        return card
 
-        q_row = QHBoxLayout()
-        self.q_label = self._label("质量")
-        q_row.addWidget(self.q_label)
-        self.q_slider = QSlider(Qt.Horizontal)
-        self.q_slider.setRange(40, 100)
-        self.q_slider.setValue(self.cfg.convert_quality)
-        self.q_slider.valueChanged.connect(
-            lambda v: self.q_val.setText(f"{v}")
-        )
-        self.q_val = QLabel(str(self.cfg.convert_quality))
-        self.q_val.setFixedWidth(28)
-        self.q_val.setAlignment(Qt.AlignRight)
-        self.q_val.setStyleSheet("background:transparent; font-weight:600;")
-        q_row.addWidget(self.q_slider, 1)
-        q_row.addWidget(self.q_val)
-        right_lay.addLayout(q_row)
-
-        size_row = QHBoxLayout()
-        size_row.addWidget(self._label("长边限制"))
-        size_row.addStretch(1)
-        self.size_spin = QSpinBox()
-        self.size_spin.setRange(0, 20000)
-        self.size_spin.setSingleStep(256)
-        self.size_spin.setSpecialValueText("原始尺寸")
-        self.size_spin.setSuffix(" px")
-        self.size_spin.setButtonSymbols(QAbstractSpinBox.NoButtons)
-        self.size_spin.setValue(self.cfg.convert_max_side)
-        size_row.addWidget(self.size_spin)
-        right_lay.addLayout(size_row)
-
-        dir_row = QHBoxLayout()
-        dir_row.addWidget(self._label("输出到原图目录"))
-        dir_row.addStretch(1)
-        self.same_dir = ToggleSwitch()
-        self.same_dir.setChecked(not bool(self.cfg.convert_dir))
-        self.same_dir.toggled.connect(self._sync_dir)
-        dir_row.addWidget(self.same_dir)
-        right_lay.addLayout(dir_row)
-
-        self.dir_edit = QLineEdit(self.cfg.convert_dir)
-        self.dir_edit.setPlaceholderText("选择输出目录…")
-        right_lay.addWidget(self.dir_edit)
-        pick_dir = QPushButton("浏览…")
-        pick_dir.clicked.connect(self._pick_out_dir)
-        right_lay.addWidget(pick_dir)
-        self._sync_dir()
-
-        right_lay.addSpacing(4)
-        self.progress = MiniBar(theme.PRIMARY, show_text=False, height=4)
-        self.progress.hide()
-        right_lay.addWidget(self.progress)
-
-        self.status = QLabel("选择图片后开始转换")
-        self.status.setWordWrap(True)
-        self.status.setStyleSheet(
-            f"color:{theme.TEXT_SUB}; font-size:12px; background:transparent;"
-        )
-        right_lay.addWidget(self.status)
-
-        self.run_btn = QPushButton("开始转换")
-        self.run_btn.setObjectName("Primary")
-        self.run_btn.setMinimumHeight(38)
-        self.run_btn.clicked.connect(self._run)
-        right_lay.addWidget(self.run_btn)
-
-        foot = QLabel(
-            "输出格式：PNG / JPEG / WEBP / BMP / TIFF\n"
-            "不覆盖原文件，重名会自动追加序号；支持多选与整目录递归。"
-        )
-        foot.setWordWrap(True)
-        foot.setStyleSheet(
-            f"color:{theme.TEXT_FAINT}; font-size:11px; background:transparent;"
-            f" padding-top:8px;"
-        )
-        right_lay.addWidget(foot)
-        right_lay.addStretch(1)
-        cols.addWidget(right, 0)
-
-        root.addLayout(cols, 1)
-
-    # ---------- 辅助 ----------
+    # ------------------------------------------------------------ 设置卡片
     @staticmethod
-    def _label(text: str) -> QLabel:
-        lab = QLabel(text)
-        lab.setObjectName("Muted")
-        lab.setStyleSheet("background: transparent; font-size: 12px;")
+    def _caption(text: str = "") -> CaptionLabel:
+        lab = CaptionLabel(text)
+        lab.setTextColor(QColor("#6B7280"), QColor("#9AA3B2"))
+        lab.setWordWrap(True)
         return lab
 
-    def _sync_lossy(self) -> None:
-        lossy = image_convert.FORMATS[self.fmt_combo.currentData()]["lossy"]
-        self.q_slider.setEnabled(lossy)
-        self.q_val.setEnabled(lossy)
+    @staticmethod
+    def _field_row(label: str, right: QWidget | None = None) -> tuple[QHBoxLayout, BodyLabel]:
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        lab = BodyLabel(label)
+        row.addWidget(lab)
+        row.addStretch(1)
+        if right is not None:
+            row.addWidget(right)
+        return row, lab
+
+    def _build_options(self) -> QWidget:
+        card = Card("输出设置", icon=FIF.SETTING, spacing=10)
+        card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        b = card.body
+
+        # 目标格式
+        row, _ = self._field_row("目标格式")
+        b.addLayout(row)
+        self.fmt_seg = SegmentedWidget()
+        for name in image_convert.FORMATS:
+            self.fmt_seg.addItem(name, name, onClick=lambda n=name: self._on_format(n))
+        b.addWidget(self.fmt_seg)
+        self.fmt_note = self._caption()
+        b.addWidget(self.fmt_note)
+        b.addWidget(hline())
+
+        # 质量
+        self.q_val = StrongBodyLabel("88")
+        self.q_val.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.q_val.setFixedWidth(self.q_val.fontMetrics().horizontalAdvance("100") + 8)
+        row, self.q_label = self._field_row("质量", self.q_val)
+        b.addLayout(row)
+        self.q_slider = Slider(Qt.Horizontal)
+        self.q_slider.setRange(40, 100)
+        self.q_slider.valueChanged.connect(self._on_quality)
+        self.q_slider.sliderReleased.connect(self._save_options)
+        b.addWidget(self.q_slider)
+        self.q_note = self._caption()
+        b.addWidget(self.q_note)
+        b.addWidget(hline())
+
+        # 长边限制
+        self.size_spin = SpinBox()
+        self.size_spin.setRange(0, 20000)
+        self.size_spin.setSingleStep(256)
+        self.size_spin.setSpecialValueText("不限制")
+        self.size_spin.setSuffix(" px")
+        self.size_spin.setFixedWidth(150)
+        self.size_spin.valueChanged.connect(lambda _v: self._save_options())
+        row, _ = self._field_row("长边限制", self.size_spin)
+        b.addLayout(row)
+        b.addWidget(self._caption("长边超过该值时等比缩小，0 表示保持原尺寸"))
+        b.addWidget(hline())
+
+        # 开关
+        self.recursive_sw = SwitchButton("关", None, IndicatorPosition.RIGHT)
+        self.exif_sw = SwitchButton("关", None, IndicatorPosition.RIGHT)
+        for sw in (self.recursive_sw, self.exif_sw):
+            sw.setOnText("开")
+            sw.setOffText("关")
+            sw.checkedChanged.connect(lambda _on: self._save_options())
+        row, _ = self._field_row("包含子文件夹", self.recursive_sw)
+        b.addLayout(row)
+        row, self.exif_label = self._field_row("保留 EXIF 信息", self.exif_sw)
+        b.addLayout(row)
+        self.exif_note = self._caption()
+        b.addWidget(self.exif_note)
+        b.addWidget(hline())
+
+        # 输出位置
+        row, _ = self._field_row("输出位置")
+        b.addLayout(row)
+        self.same_radio = RadioButton("原图所在目录")
+        self.custom_radio = RadioButton("指定目录")
+        grp = QButtonGroup(card)
+        grp.addButton(self.same_radio)
+        grp.addButton(self.custom_radio)
+        radios = QHBoxLayout()
+        radios.setSpacing(16)
+        radios.addWidget(self.same_radio)
+        radios.addWidget(self.custom_radio)
+        radios.addStretch(1)
+        b.addLayout(radios)
+        self.same_radio.toggled.connect(self._on_dir_mode)
+        dir_row = QHBoxLayout()
+        dir_row.setSpacing(8)
+        self.dir_label = ElidedLabel()
+        dir_row.addWidget(self.dir_label, 1)
+        self.browse_btn = PushButton(FIF.FOLDER, "浏览…")
+        self.browse_btn.clicked.connect(self._pick_out_dir)
+        dir_row.addWidget(self.browse_btn)
+        b.addLayout(dir_row)
+
+        b.addSpacing(6)
+        # 进度与执行
+        self.progress = ProgressBar()
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        self.progress.hide()
+        b.addWidget(self.progress)
+        self.status = ElidedLabel()
+        b.addWidget(self.status)
+        self.run_btn = PrimaryPushButton(FIF.PLAY, "开始转换")
+        self.run_btn.setMinimumHeight(36)
+        self.run_btn.clicked.connect(self._run_or_cancel)
+        b.addWidget(self.run_btn)
+        foot = self._caption("原文件不会被修改；目标重名时自动追加序号")
+        b.addWidget(foot)
+        b.addStretch(1)
+        return card
+
+    # ------------------------------------------------------------ 选项
+    def _load_options(self) -> None:
+        cfg = get_settings()
+        fmt = cfg.convert_format.upper()
+        if fmt not in image_convert.FORMATS:
+            fmt = "WEBP"
+        self._loading = True
+        self.fmt_seg.setCurrentItem(fmt)
+        self._fmt = fmt
+        self.q_slider.setValue(cfg.convert_quality)
+        self.q_val.setText(str(cfg.convert_quality))
+        self.size_spin.setValue(cfg.convert_max_side)
+        self.recursive_sw.setChecked(bool(getattr(cfg, "convert_recursive", True)))
+        self.exif_sw.setChecked(bool(getattr(cfg, "convert_keep_exif", False)))
+        if cfg.convert_dir:
+            self.custom_radio.setChecked(True)
+        else:
+            self.same_radio.setChecked(True)
+        self._loading = False
+        self._sync_format()
+        self._sync_dir()
+
+    def _save_options(self) -> None:
+        if getattr(self, "_loading", False):
+            return
+        cfg = get_settings()
+        cfg.convert_format = self._fmt
+        cfg.convert_quality = self.q_slider.value()
+        cfg.convert_max_side = self.size_spin.value()
+        cfg.convert_dir = self._custom_dir if self.custom_radio.isChecked() else ""
+        # 以下两项若 Settings 未声明字段则仅本次运行有效
+        cfg.convert_recursive = self.recursive_sw.isChecked()
+        cfg.convert_keep_exif = self.exif_sw.isChecked()
+        cfg.save()
+
+    def _on_format(self, name: str) -> None:
+        self._fmt = name
+        self._sync_format()
+        self._save_options()
+
+    def _on_quality(self, v: int) -> None:
+        self.q_val.setText(str(v))
+
+    def _sync_format(self) -> None:
+        lossy = image_convert.is_lossy(self._fmt)
+        self.fmt_note.setText(FORMAT_NOTES.get(self._fmt, ""))
+        for w in (self.q_slider, self.q_val, self.q_label):
+            w.setEnabled(lossy)
+        self.q_note.setText("数值越高画质越好、体积越大，推荐 80–90"
+                            if lossy else f"{self._fmt} 为无损格式，不使用质量参数")
+        exif_ok = self._fmt in image_convert.EXIF_FORMATS
+        self.exif_sw.setEnabled(exif_ok)
+        self.exif_label.setEnabled(exif_ok)
+        self.exif_note.setText("保留拍摄时间、相机等信息，默认去除以保护隐私"
+                               if exif_ok else f"{self._fmt} 不支持写入 EXIF")
+
+    def _on_dir_mode(self, *_):
+        if self.custom_radio.isChecked() and not self._custom_dir and not self._loading:
+            self._pick_out_dir()
+        self._sync_dir()
+        self._save_options()
 
     def _sync_dir(self) -> None:
-        manual = not self.same_dir.isChecked()
-        self.dir_edit.setEnabled(manual)
-
-    # ---------- 选取 ----------
-    def _pick_files(self) -> None:
-        files, _ = QFileDialog.getOpenFileNames(
-            self, "选择图片", "",
-            "图片文件 (*.png *.jpg *.jpeg *.webp *.bmp *.gif *.tif *.tiff *.ico)",
-        )
-        if files:
-            self._add(files)
-
-    def _pick_dir(self) -> None:
-        folder = QFileDialog.getExistingDirectory(self, "选择图片文件夹")
-        if folder:
-            found = image_convert.collect_images([folder])
-            if not found:
-                QMessageBox.information(self, "提示", "该文件夹下没有找到支持的图片。")
-                return
-            self._add(found)
+        custom = self.custom_radio.isChecked()
+        self.browse_btn.setEnabled(custom)
+        if custom and self._custom_dir:
+            self.dir_label.setText(os.path.normpath(self._custom_dir))
+        elif custom:
+            self.dir_label.setText("尚未选择输出目录")
+        else:
+            self.dir_label.setText("与每张原图保存在同一文件夹")
 
     def _pick_out_dir(self) -> None:
-        folder = QFileDialog.getExistingDirectory(self, "选择输出目录")
+        folder = QFileDialog.getExistingDirectory(self, "选择输出目录", self._custom_dir)
         if folder:
-            self.same_dir.setChecked(False)
-            self.dir_edit.setText(folder)
+            self._custom_dir = folder
+            self.custom_radio.setChecked(True)
+        elif not self._custom_dir:
+            self.same_radio.setChecked(True)
+        self._sync_dir()
+        self._save_options()
+
+    # ------------------------------------------------------------ 添加文件
+    def _pick_files(self) -> None:
+        if self._busy():
+            return
+        files, _ = QFileDialog.getOpenFileNames(self, "选择图片", "", INPUT_FILTER)
+        if files:
+            self._add_paths(files)
+
+    def _pick_dir(self) -> None:
+        if self._busy():
+            return
+        folder = QFileDialog.getExistingDirectory(self, "选择图片文件夹")
+        if folder:
+            self._add_paths([folder])
 
     def _add_paths(self, paths: list[str]) -> None:
-        """拖入的路径可能是文件夹，统一展开成图片列表。"""
-        files = image_convert.collect_images(paths)
+        """文件或文件夹，统一展开为图片列表。"""
+        files = image_convert.collect_images(paths, recursive=self.recursive_sw.isChecked())
         if not files:
-            QMessageBox.information(self, "提示", "没有找到支持的图片文件。")
+            notify(self, "warning", "没有找到图片", "所选位置中没有受支持的图片文件")
             return
-        self._add(files)
-
-    def _add(self, files: list[str]) -> None:
-        existing = {os.path.normcase(f) for f in self._files}
-        added = 0
+        added = []
         for f in files:
-            key = os.path.normcase(f)
-            if key in existing:
+            key = os.path.normcase(os.path.abspath(f))
+            if key in self._index:
                 continue
-            existing.add(key)
-            self._files.append(f)
-            self.list.addItem(os.path.basename(f))
-            added += 1
-        self.count_badge.setText(f"{len(self._files)} 张")
-        self.status.setText(f"已添加 {added} 张，共 {len(self._files)} 张")
-        self.list.viewport().update()
+            try:
+                size = os.path.getsize(f)
+            except OSError:
+                size = 0
+            self._index[key] = len(self._files)
+            self._files.append({"path": f, "size": size, "status": "wait",
+                                "detail": "", "dst": ""})
+            added.append(f)
+        if not added:
+            notify(self, "info", "已在列表中", "所选图片都已添加过")
+            return
+        self.table.setUpdatesEnabled(False)
+        for f in added:
+            self._append_row(self._index[os.path.normcase(os.path.abspath(f))])
+        self.table.setUpdatesEnabled(True)
+        self._refresh_state()
+        self._load_thumbs(added)
+
+    def _append_row(self, i: int) -> None:
+        item = self._files[i]
+        r = self.table.rowCount()
+        self.table.insertRow(r)
+        name = QTableWidgetItem(os.path.basename(item["path"]))
+        name.setToolTip(os.path.normpath(item["path"]))
+        name.setIcon(self._thumbs.get(item["path"], FIF.PHOTO.icon()))
+        self.table.setItem(r, 0, name)
+        size = QTableWidgetItem(fmt_size(item["size"]))
+        size.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.table.setItem(r, 1, size)
+        result = QTableWidgetItem()
+        result.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.table.setItem(r, 2, result)
+        self.table.setItem(r, 3, QTableWidgetItem())
+        self._paint_status(r)
+        btn = TransparentToolButton(FIF.CLOSE)
+        btn.setFixedSize(28, 28)
+        btn.setIconSize(QSize(10, 10))
+        btn.setToolTip("从列表移除")
+        btn.clicked.connect(lambda _=False, b=btn: self._remove_by_button(b))
+        holder = QWidget()
+        hl = QHBoxLayout(holder)
+        hl.setContentsMargins(0, 0, 0, 0)
+        hl.addWidget(btn, 0, Qt.AlignCenter)
+        self.table.setCellWidget(r, 4, holder)
+
+    def _load_thumbs(self, paths: list[str]) -> None:
+        w = TaskWorker(load_thumbs, paths[:500])
+        w.done.connect(self._on_thumbs)
+        w.finished.connect(lambda: self._workers.remove(w) if w in self._workers else None)
+        self._workers.append(w)
+        w.start()
+
+    def _on_thumbs(self, pairs) -> None:
+        for path, img in pairs:
+            icon = square_icon(img)
+            self._thumbs[path] = icon
+            idx = self._index.get(os.path.normcase(os.path.abspath(path)))
+            if idx is not None and idx < self.table.rowCount():
+                it = self.table.item(idx, 0)
+                if it is not None:
+                    it.setIcon(icon)
+
+    # ------------------------------------------------------------ 移除
+    def _remove_by_button(self, btn) -> None:
+        if self._busy():
+            return
+        for r in range(self.table.rowCount()):
+            holder = self.table.cellWidget(r, 4)
+            if holder is not None and holder.isAncestorOf(btn):
+                self._remove_rows([r])
+                return
+
+    def _remove_rows(self, rows: list[int]) -> None:
+        for r in sorted(set(rows), reverse=True):
+            if 0 <= r < len(self._files):
+                self._files.pop(r)
+                self.table.removeRow(r)
+        self._reindex()
+        self._refresh_state()
+
+    def _reindex(self) -> None:
+        self._index = {os.path.normcase(os.path.abspath(f["path"])): i
+                       for i, f in enumerate(self._files)}
 
     def _clear(self) -> None:
+        if self._busy():
+            return
         self._files.clear()
-        self.list.clear()
-        self.count_badge.setText("0 张")
-        self.status.setText("选择图片后开始转换")
+        self._index.clear()
+        self.table.setRowCount(0)
+        self._refresh_state()
 
-    # ---------- 转换 ----------
+    # ------------------------------------------------------------ 状态显示
+    STATUS = {
+        "wait": ("等待", "TEXT_FAINT"),
+        "run": ("转换中…", "CHART_CPU"),
+        "skip": ("已取消", "TEXT_FAINT"),
+        "fail": ("失败", "RED"),
+        "ok": ("完成", "GREEN"),
+    }
+
+    def _paint_status(self, r: int) -> None:
+        st_item = self.table.item(r, 3)
+        res_item = self.table.item(r, 2)
+        if st_item is None or res_item is None or r >= len(self._files):
+            return
+        item = self._files[r]
+        text, key = self.STATUS.get(item["status"], ("", "TEXT_FAINT"))
+        st_item.setText(text)
+        st_item.setForeground(QColor(theme.color(key)))
+        detail = item["detail"] if item["status"] in ("ok", "fail") else ""
+        res_item.setText(detail)
+        res_item.setForeground(QColor(theme.color("RED" if item["status"] == "fail" else "TEXT")))
+        tip = detail
+        if item["dst"]:
+            tip = f"{detail}\n输出：{os.path.normpath(item['dst'])}"
+        st_item.setToolTip(tip)
+        res_item.setToolTip(tip)
+
+    def _recolor_status(self, *_):
+        for r in range(self.table.rowCount()):
+            self._paint_status(r)
+        self._refresh_state()
+
+    def _refresh_state(self) -> None:
+        n = len(self._files)
+        has = n > 0
+        self.stack.setCurrentIndex(1 if has else 0)
+        self.list_hint.setVisible(has)
+        for b in (self.add_btn, self.add_dir_btn, self.clear_btn):
+            b.setVisible(has)
+        total = sum(f["size"] for f in self._files)
+        self.count_pill.set_state(f"{n} 张 · {fmt_size(total)}" if has else "0 张",
+                                  "blue" if has else "gray")
+        if not self._busy():
+            self.run_btn.setEnabled(has)
+            self.status.setText(f"已添加 {n} 张图片，准备就绪" if has
+                                else "添加图片后即可开始转换")
+
+    # ------------------------------------------------------------ 拖放 / 键盘
+    def eventFilter(self, obj, e) -> bool:  # noqa: N802
+        if not hasattr(self, "table"):
+            return super().eventFilter(obj, e)
+        if obj is self:
+            t = e.type()
+            if t in (QEvent.DragEnter, QEvent.DragMove):
+                if e.mimeData().hasUrls() and not self._busy():
+                    e.acceptProposedAction()
+                    self.drop.set_drag_active(True)
+                    return True
+            elif t == QEvent.DragLeave:
+                self.drop.set_drag_active(False)
+            elif t == QEvent.Drop:
+                self.drop.set_drag_active(False)
+                paths = [u.toLocalFile() for u in e.mimeData().urls() if u.isLocalFile()]
+                if paths and not self._busy():
+                    e.acceptProposedAction()
+                    self._add_paths(paths)
+                    return True
+        elif obj is self.table and e.type() == QEvent.KeyPress:
+            if e.key() in (Qt.Key_Delete, Qt.Key_Backspace) and not self._busy():
+                rows = [i.row() for i in self.table.selectionModel().selectedRows()]
+                if rows:
+                    self._remove_rows(rows)
+                    return True
+        return super().eventFilter(obj, e)
+
+    # ------------------------------------------------------------ 转换
+    def _busy(self) -> bool:
+        return self._job is not None and self._job.isRunning()
+
+    def _run_or_cancel(self) -> None:
+        if self._busy():
+            self._cancel.set()
+            self.run_btn.setEnabled(False)
+            self.status.setText("正在停止，当前图片完成后结束…")
+            return
+        self._run()
+
     def _run(self) -> None:
         if not self._files:
-            QMessageBox.information(self, "提示", "请先选择要转换的图片。")
             return
-        fmt = self.fmt_combo.currentData()
-        out_dir = "" if self.same_dir.isChecked() else self.dir_edit.text().strip()
-        if not self.same_dir.isChecked() and not out_dir:
-            QMessageBox.information(self, "提示", "请选择输出目录，或勾选「与原图相同」。")
-            return
+        out_dir = ""
+        if self.custom_radio.isChecked():
+            out_dir = self._custom_dir
+            if not out_dir:
+                notify(self, "warning", "请选择输出目录", "或改为输出到原图所在目录")
+                return
+        self._save_options()
+        for i, f in enumerate(self._files):
+            f.update(status="wait", detail="", dst="")
+            self._paint_status(i)
 
-        # 记住偏好
-        self.cfg.convert_format = fmt
-        self.cfg.convert_quality = self.q_slider.value()
-        self.cfg.convert_max_side = self.size_spin.value()
-        self.cfg.convert_dir = out_dir
-        self.cfg.save()
-
-        self.run_btn.setEnabled(False)
-        self.run_btn.setText("转换中…")
+        self._cancel.clear()
+        self._live = []
+        self._out_dir = out_dir
+        paths = [f["path"] for f in self._files]
+        params = dict(out_dir=out_dir, fmt=self._fmt,
+                      quality=self.q_slider.value(),
+                      max_side=self.size_spin.value(),
+                      keep_exif=self.exif_sw.isChecked() and self.exif_sw.isEnabled())
+        self.progress.setValue(0)
         self.progress.show()
-        self.progress.set_value(0)
+        self.run_btn.setText("停止")
+        self.run_btn.setIcon(FIF.PAUSE)
+        for b in (self.add_btn, self.add_dir_btn, self.clear_btn):
+            b.setEnabled(False)
 
-        self._worker = _ConvertWorker(
-            list(self._files), fmt, self.q_slider.value(),
-            self.size_spin.value(), out_dir, self,
-        )
-        self._worker.progress.connect(self._on_progress)
-        self._worker.done.connect(self._on_done)
-        self._worker.start()
+        self._job = TaskWorker(self._convert_all, paths, params, with_progress=True)
+        self._job.progress.connect(self._on_progress)
+        self._job.done.connect(self._on_done)
+        self._job.failed.connect(lambda msg: self._on_done(None, msg))
+        self._job.start()
 
-    def _on_progress(self, done: int, total: int, name: str) -> None:
-        self.progress.set_value(done / max(total, 1) * 100)
-        self.status.setText(f"转换中 {done + 1}/{total}：{name}")
+    def _convert_all(self, paths: list[str], params: dict, progress) -> list:
+        """后台线程：逐张转换，进度通过 ``start:i`` / ``done:i`` 通知界面。"""
+        for i, src in enumerate(paths):
+            if self._cancel.is_set():
+                break
+            progress(f"start:{i}")
+            self._live.append(image_convert.convert_one(src, **params))
+            progress(f"done:{i}")
+        return list(self._live)
 
-    def _on_done(self, results: list) -> None:
-        self.progress.set_value(100)
+    def _on_progress(self, msg: str) -> None:
+        kind, _, idx = msg.partition(":")
+        i = int(idx)
+        if i >= len(self._files):
+            return
+        total = len(self._files)
+        item = self._files[i]
+        if kind == "start":
+            item["status"] = "run"
+            self.status.setText(f"正在转换 {i + 1} / {total}：{os.path.basename(item['path'])}")
+            self.table.scrollToItem(self.table.item(i, 0))
+        else:
+            res = self._live[i]
+            if res.ok:
+                item["status"] = "ok"
+                item["dst"] = res.dst
+                item["detail"] = fmt_size(res.after)
+                if res.before:
+                    delta = (res.after - res.before) / res.before * 100
+                    item["detail"] += f" · {delta:+.0f}%".replace("-", "−")
+            else:
+                item["status"] = "fail"
+                item["detail"] = res.error or "未知错误"
+            self.progress.setValue(int((i + 1) / total * 100))
+        self._paint_status(i)
+
+    def _on_done(self, results, err: str = "") -> None:
+        if self._job is not None:
+            self._job.wait(200)
+        self._job = None
         self.progress.hide()
-        self.run_btn.setEnabled(True)
         self.run_btn.setText("开始转换")
+        self.run_btn.setIcon(FIF.PLAY)
+        for b in (self.add_btn, self.add_dir_btn, self.clear_btn):
+            b.setEnabled(True)
+        for i, f in enumerate(self._files):
+            if f["status"] in ("wait", "run"):
+                f["status"] = "skip"
+                self._paint_status(i)
+        self._refresh_state()
+        if results is None:
+            notify(self, "error", "转换出错", err)
+            return
 
         ok = [r for r in results if r.ok]
         fail = [r for r in results if not r.ok]
+        skipped = len(self._files) - len(results)
         before = sum(r.before for r in ok)
         after = sum(r.after for r in ok)
-        saved = before - after
-        pct = (saved / before * 100) if before else 0
-
-        text = f"完成 {len(ok)}/{len(results)} 张"
+        parts = [f"成功 {len(ok)} 张"]
+        if fail:
+            parts.append(f"失败 {len(fail)} 张")
+        if skipped > 0:
+            parts.append(f"未处理 {skipped} 张")
+        summary = "，".join(parts)
         if ok:
-            text += f"，体积 {before / 1048576:.1f}MB → {after / 1048576:.1f}MB"
-            if saved > 0:
-                text += f"（减少 {pct:.0f}%）"
-        if fail:
-            text += f"；{len(fail)} 张失败（{fail[0].error}）"
-        self.status.setText(text)
+            summary += f" · {fmt_size(before)} → {fmt_size(after)}"
+            if before and after < before:
+                summary += f"（减少 {(before - after) / before * 100:.0f}%）"
+        self.status.setText(summary)
 
-        if fail:
-            QMessageBox.warning(self, "部分失败", text)
-        if self._worker is not None:
-            self._worker.wait(500)
-            self._worker = None
+        target = self._out_dir or (os.path.dirname(ok[0].dst) if ok else "")
+        title = "转换完成" if not fail and skipped <= 0 else "转换结束"
+        factory = InfoBar.success if not fail else InfoBar.warning
+        bar = factory(title=title, content=summary, orient=Qt.Vertical,
+                      isClosable=True, position=InfoBarPosition.TOP_RIGHT,
+                      duration=8000, parent=self.window())
+        if target and os.path.isdir(target):
+            btn = PushButton("打开输出目录")
+            btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(target)))
+            bar.addWidget(btn)
+
+
+class ToolsPage(BasePage):
+    """Standalone image converter for callers outside the utility hub."""
+
+    def __init__(self, parent=None):
+        super().__init__("toolsPage", "图片转换", parent=parent)
+        self.vbox.addWidget(ImageConversionPanel(self.view))

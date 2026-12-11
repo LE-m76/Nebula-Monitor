@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field
 
 
 def _config_dir() -> str:
@@ -53,14 +53,27 @@ class Settings:
     disk_delivery_optimization: bool = True
     # 界面
     accent: str = "#2563EB"
+    theme_mode: str = "auto"          # auto / light / dark
+    mica_effect: bool = True          # Win11 云母背景
     window_opacity: int = 100
+    # 告警
+    alert_enabled: bool = False
+    alert_cpu: int = 90
+    alert_mem: int = 90
+    alert_disk: int = 95
+    alert_duration: int = 15
+    alert_cooldown: int = 300
     # 工具页记忆
     convert_format: str = "WEBP"
     convert_quality: int = 88
     convert_max_side: int = 0
     convert_dir: str = ""
+    convert_recursive: bool = True
+    convert_keep_exif: bool = False
+    recent_colors: list[str] = field(default_factory=list)
     # 状态记忆
     last_page: int = 0
+    last_route: str = ""
 
     def save(self) -> None:
         try:
@@ -76,7 +89,13 @@ class Settings:
         self.window_opacity = max(85, min(100, int(self.window_opacity)))
         self.convert_quality = max(40, min(100, int(self.convert_quality)))
         self.convert_max_side = max(0, min(20000, int(self.convert_max_side)))
-        self.last_page = max(0, min(5, int(self.last_page)))
+        self.last_page = max(0, min(10, int(self.last_page)))
+        self.alert_duration = max(0,min(300,int(self.alert_duration)))
+        self.alert_cooldown = max(30,min(3600,int(self.alert_cooldown)))
+        if self.theme_mode not in ("auto", "light", "dark"):
+            self.theme_mode = "auto"
+        for name in ("alert_cpu", "alert_mem", "alert_disk"):
+            setattr(self, name, max(50, min(100, int(getattr(self, name)))))
 
 
 _instance: "Settings | None" = None

@@ -49,7 +49,7 @@ class CheckMark(QAbstractButton):
             ])
         else:
             p.setPen(QPen(QColor(theme.BORDER_STRONG), 1.4))
-            p.setBrush(QColor("#FFFFFF"))
+            p.setBrush(QColor(theme.CARD))
             p.drawRoundedRect(QRectF(0.7, y + 0.7, b - 1.4, b - 1.4), 5, 5)
 
         if not self.isEnabled():

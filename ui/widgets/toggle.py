@@ -6,6 +6,7 @@ from PySide6.QtGui import QPainter, QColor, QPen
 from PySide6.QtWidgets import QAbstractButton
 
 from ui import theme
+from .components import color_spec, resolve_color
 
 
 class ToggleSwitch(QAbstractButton):
@@ -14,7 +15,7 @@ class ToggleSwitch(QAbstractButton):
         self.setCheckable(True)
         self.setCursor(Qt.PointingHandCursor)
         self.setFixedSize(40, 22)
-        self._accent = accent or theme.PRIMARY
+        self._accent = color_spec(accent) if accent else "PRIMARY"
         self._pos = 0.0
         self._anim = QPropertyAnimation(self, b"knob", self)
         self._anim.setDuration(130)
@@ -22,7 +23,7 @@ class ToggleSwitch(QAbstractButton):
         self.toggled.connect(self._animate)
 
     def set_accent(self, hex_color: str) -> None:
-        self._accent = hex_color
+        self._accent = color_spec(hex_color)
         self.update()
 
     def get_knob(self) -> float:
@@ -52,8 +53,8 @@ class ToggleSwitch(QAbstractButton):
         w, h = self.width(), self.height()
         r = h / 2
 
-        off = QColor("#D8DEE7")
-        on = QColor(self._accent)
+        off = resolve_color("BORDER_STRONG")
+        on = resolve_color(self._accent)
         track = QColor(
             int(off.red() + (on.red() - off.red()) * self._pos),
             int(off.green() + (on.green() - off.green()) * self._pos),
@@ -69,6 +70,6 @@ class ToggleSwitch(QAbstractButton):
         p.drawEllipse(QRectF(x, 3, knob_d, knob_d))
 
         if self.isEnabled() is False:
-            p.setBrush(QColor(255, 255, 255, 130))
+            p.setBrush(resolve_color("CARD", 130))
             p.drawRoundedRect(QRectF(0, 0, w, h), r, r)
         p.end()

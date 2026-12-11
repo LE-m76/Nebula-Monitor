@@ -1,13 +1,15 @@
 # Nebula Monitor · 星云监控
 
-**轻量、简洁的 Windows 性能监控与系统清理工具** — 实时看 CPU / GPU / 内存 / 磁盘，顺手释放内存、清缓存、做一次一键优化。
+轻量 Windows 系统监控与清理工具，支持 CPU、GPU、网络和蓝牙电量监控，并内置桌面与文件工具。
 
-> 纯 Python + PySide6 实现，界面全部自绘（环形仪表、折线、核心条、开关、图标均无图片资源），常驻右下角托盘。
+[下载 Windows 便携版](https://github.com/LE-m76/Nebula-Monitor/releases/latest)
+
+> Python + PySide6 实现，界面基于 [PySide6-Fluent-Widgets](https://github.com/zhiyiYo/PyQt-Fluent-Widgets)（Windows 11 Fluent 风格，支持浅色 / 深色 / 跟随系统），仪表、折线、核心网格等图表为自绘，常驻右下角托盘。
 
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![PySide6](https://img.shields.io/badge/PySide6-6.x-41CD52?logo=qt&logoColor=white)
 ![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0078D6?logo=windows&logoColor=white)
-![License](https://img.shields.io/badge/License-MIT-green)
+![License](https://img.shields.io/badge/License-GPLv3-blue)
 
 ---
 
@@ -29,42 +31,62 @@
 
 ## 功能
 
+### 2.2 新增
+- 独立网络页面：分网卡实时速率、会话累计流量、网络连接搜索，双击定位进程
+- 设备页面：查询已连接的经典蓝牙 / 蓝牙 LE 设备，显示驱动可提供的电量
+- 空间分析、性能历史与 CSV 导出、清理记录、注册表启动项禁用与恢复
+- 性能悬浮窗、持续超标告警与通知冷却设置、进程详情
+- 实用工具新增文件哈希校验、批量重命名、目录清单、屏幕取色、保持唤醒、窗口置顶、音频输出切换、倒计时、文件占用查询、图片处理及版本检查
+- 概览网络卡片 / 曲线可点击进入网络详情；CPU、内存、磁盘、GPU 也有对应跳转
+- 全新 N 字形应用图标，多尺寸 ICO 与 PNG，可由 `tools/build_icon.py` 重建
+
+完整入口、兼容范围和验证说明见 [2.2 功能说明](docs/FEATURES_2_2.md)。
+
 ### 系统概览
-- KPI 条：CPU 使用率、内存占用、系统盘、GPU 占用一屏可见
-- CPU / GPU 环形仪表 + 实时折线，颜色随负载在绿 / 橙 / 红之间过渡
-- 内存环形图：已用、可用、总量
-- 每个逻辑核心独立占用条，悬停查看数值
+- KPI 卡片：CPU、内存、系统盘、GPU、网络，每张带状态标签与迷你趋势线
+- 处理器 / 显卡 / 内存详情卡：仪表 + 规格信息 + 带坐标轴的历史曲线（悬停查看数值）
+- CPU 各核心：网格小卡片，每个逻辑核心显示实时占用与历史曲线，列数随窗口宽度自适应
+- 网络上下行与磁盘读写速率曲线
 - 磁盘分区容量条（占用越高越警示）+ 系统信息、开机时长
 
 ### 进程管理
-- 按内存 / CPU 排序的 Top 进程，支持名称搜索
+- 进程总数、总 CPU、总内存汇总卡片
+- 全部进程列表：程序图标、路径、内嵌占用条；按内存 / CPU / 名称排序，按名称或 PID 搜索
 - CPU 按整机占比换算，读数与任务管理器一致
-- 页面可见时每 2.5 秒自动刷新；结束进程带确认，系统关键进程受保护
+- 页面可见时每 2.5 秒自动刷新，保留选中项与滚动位置
+- 右键菜单：结束进程、打开文件位置、复制 PID / 名称 / 路径；结束进程带确认，系统关键进程受保护
 
 ### 清理
 - **内存释放**（参考 Mem Reduct 机制，不结束任何进程）
   - 裁剪进程工作集（`EmptyWorkingSet`）
   - 通过 `NtSetSystemInformation` 清理待机列表、修改页、合并列表与系统缓存
-  - 非管理员运行时自动降级并提示
-- **磁盘清理**：用户/系统临时文件、缩略图、浏览器 Cache、Windows 更新缓存、传递优化、崩溃转储；回收站默认不勾选
+  - 清理系统文件缓存（`SetSystemFileCacheSize`）
+  - 以管理员运行时自动启用所需特权；非管理员运行时自动降级并提示
+- **磁盘清理**：用户/系统临时文件、缩略图、浏览器 Cache（Edge / Chrome 全部配置文件与 Firefox）、Windows 更新缓存、传递优化、崩溃转储；回收站默认不勾选，勾选时单独警告不可恢复
+- 后台扫描与清理，逐项显示进度，清理后自动重新扫描
 - 右侧磁盘空间卡片实时显示各分区占用
 
 ### 系统优化
-- 一键优化：释放内存、清理临时文件、刷新 DNS、切换高性能电源，可自由勾选，逐步输出日志
+- 一键优化：释放内存、清理临时文件、刷新 DNS、切换高性能电源，可自由勾选，每步显示状态，日志可折叠
 - 电源计划一键切换（平衡 / 高性能 / 节能）
-- 当前状态：内存占用、系统盘可用、开机自启、系统版本
+- 当前状态：内存占用、系统盘可用、开机自启、系统版本、运行时长
+- 快速打开 Windows 存储设置 / 启动应用设置
 
 ### 实用工具
 - 图片格式批量转换：PNG / JPEG / WEBP / BMP / TIFF
-- 支持拖入文件或整个文件夹、递归扫描、质量与长边限制
+- 支持拖入文件或整个文件夹、递归扫描、质量与长边限制、可选保留 EXIF
+- 文件列表带缩略图与逐个转换状态，可随时停止
 - 不覆盖原文件，重名自动追加序号
 
 ### 设置与托盘
+- 主题（浅色 / 深色 / 跟随系统）、强调色、云母效果、窗口不透明度；左侧导航底部可一键切换深浅色
 - 刷新间隔、历史点数、界面动画、窗口隐藏时暂停采集
+- 资源告警：CPU / 内存 / 系统盘超过阈值时托盘提醒
 - 开机自启、启动最小化到托盘、关闭窗口不退出
 - 内存清理项与自动清理阈值、磁盘清理项默认勾选
-- 强调色、窗口不透明度、紧凑布局
-- 单击托盘图标切换显示，右键菜单可显示窗口 / 立即清理内存 / 退出
+- 单击托盘图标切换显示，右键菜单可显示窗口 / 立即释放内存 / 暂停监控 / 退出
+- 单实例运行：重复启动会唤起已有窗口
+- 所有改动即时生效并自动保存
 
 ---
 
@@ -74,7 +96,8 @@ Windows 上逐个进程读取内存需要 `OpenProcess`，主线程做必然掉�
 
 - **采集线程分级采样**：CPU/内存每轮，GPU 每 2 轮，磁盘每 3 轮，系统信息每 10 轮
 - **进程枚举与磁盘扫描都在后台线程**，结果回来再填表，界面不阻塞
-- 概览页控件复用，磁盘行只在分区数量变化时重建；进度条为自绘 `MiniBar`，不触发样式重算
+- 概览页控件复用，磁盘行只在分区变化时重建；进度条、核心网格均为单控件自绘，不触发样式重算
+- 内存释放、扫描、清理、优化、图片转换全部在后台线程执行
 - 页面按需创建，只打开概览时不必付出全部构造成本
 - 静态信息（CPU 型号、NVML 句柄）只读一次并缓存
 - 仪表盘可关闭动画直接跳变，进一步降低 CPU 占用
@@ -92,7 +115,13 @@ python -m venv .venv
 .venv\Scripts\python.exe run.py
 ```
 
-依赖：`PySide6`、`psutil`、`pynvml`、`Pillow`。
+依赖：`PySide6`、`PySide6-Fluent-Widgets`、`psutil`、`nvidia-ml-py`、`Pillow`、`pycaw`（含 `comtypes`）。
+
+冒烟测试（离屏渲染全部页面的浅色 / 深色截图）：
+
+```bash
+.venv\Scripts\python.exe tools\smoke_test.py 输出目录
+```
 
 ## 打包为单文件 exe
 
@@ -109,7 +138,7 @@ python -m venv .venv
 
 ```
 nebula-monitor/
-├── app.py                  # 入口：窗口、托盘、单实例
+├── app.py                  # 入口：主题、单实例
 ├── run.py
 ├── nebula-monitor.spec     # PyInstaller 配置
 ├── core/
@@ -122,15 +151,16 @@ nebula-monitor/
 │   ├── image_convert.py    # 图片批量转换
 │   └── processes.py        # 进程枚举与排序
 ├── ui/
-│   ├── main_window.py      # 图标导航、顶栏、托盘联动
+│   ├── main_window.py      # Fluent 窗口、侧边导航、标题栏状态区、托盘、告警
+│   ├── common.py           # 页面骨架、卡片、后台任务、通知
 │   ├── overview_page.py
 │   ├── process_page.py
 │   ├── clean_page.py
 │   ├── optimize_page.py
 │   ├── tools_page.py
 │   ├── settings_page.py
-│   ├── theme.py            # 设计令牌 + QSS
-│   └── widgets/            # 仪表、折线、环形图、核心条、开关、复选框、图标
+│   ├── theme.py            # 浅色 / 深色设计令牌
+│   └── widgets/            # 仪表、历史曲线、环形图、核心网格等自绘控件
 ├── workers/poller.py       # 后台采集线程
 ├── tools/                  # 图标生成、冒烟测试、截图脚本
 ├── docs/screenshots/       # 界面截图
@@ -155,4 +185,4 @@ nebula-monitor/
 
 ## License
 
-MIT
+[GPLv3](LICENSE)。界面框架 PySide6-Fluent-Widgets 采用 GPLv3 协议，因此本项目自 2.1 起由 MIT 改为 GPLv3。

@@ -122,56 +122,78 @@ def run_optimization(
     tasks: dict[str, bool],
     cfg: "config.Settings | None" = None,
     log: Callable[[str], None] | None = None,
+    step: Callable[[str, str, str], None] | None = None,
 ) -> dict:
     """按勾选执行优化，返回统计。tasks 键：memory / temp / dns / power。
 
     每个步骤独立 try，单步失败不影响其它步骤。
+    log(str)：逐行日志；step(key, state, detail)：步骤状态，
+    state 为 running / done / failed，detail 为简短结果文字（可为空）。
     """
     cfg = cfg or config.get_settings()
     say = log or (lambda _s: None)
+    mark = step or (lambda _k, _s, _d="": None)
     report: list[dict] = []
     freed_total = 0
 
     if tasks.get("memory"):
+        mark("memory", "running", "")
         try:
             say("正在释放内存…")
             result = memory_cleaner.clean_memory(cfg)
             freed = result["freed_bytes"]
             freed_total += freed
             say(f"  内存：释放 {fmt_bytes(freed)}，处理 {result['processed']} 个进程")
+            if not result.get("is_admin"):
+                say("  提示：非管理员运行，仅裁剪了进程工作集")
             report.append({"name": "内存", "ok": True, "freed": freed})
+            mark("memory", "done", f"释放 {fmt_bytes(freed)}")
         except Exception as exc:  # noqa: BLE001
             say(f"  内存：失败（{exc.__class__.__name__}）")
             report.append({"name": "内存", "ok": False})
+            mark("memory", "failed", exc.__class__.__name__)
 
     if tasks.get("temp"):
-        say("正在清理临时文件…")
-        targets = [t for t in disk_cleaner.scan() if t.key in _TEMP_KEYS]
-        freed = 0
-        removed = 0
-        for t in targets:
-            if t.size_bytes <= 0:
-                continue
-            res = disk_cleaner.clean_target(t)
-            freed += res["freed_bytes"]
-            removed += res["removed_files"]
-            say(f"  {t.label}：{fmt_bytes(res['freed_bytes'])}，{res['removed_files']} 项")
-        freed_total += freed
-        say(f"  临时文件：共释放 {fmt_bytes(freed)}，删除 {removed} 项")
-        report.append({"name": "临时文件", "ok": True, "freed": freed})
+        mark("temp", "running", "")
+        try:
+            say("正在清理临时文件…")
+            # 只扫描需要的几项，避免把浏览器缓存、更新缓存也扫一遍
+            targets = disk_cleaner.scan(keys=_TEMP_KEYS)
+            freed = 0
+            removed = 0
+            for t in targets:
+                if t.size_bytes <= 0:
+                    continue
+                res = disk_cleaner.clean_target(t)
+                freed += res["freed_bytes"]
+                removed += res["removed_files"]
+                say(f"  {t.label}：{fmt_bytes(res['freed_bytes'])}，{res['removed_files']} 项")
+            freed_total += freed
+            say(f"  临时文件：共释放 {fmt_bytes(freed)}，删除 {removed} 项")
+            report.append({"name": "临时文件", "ok": True, "freed": freed})
+            mark("temp", "done", f"释放 {fmt_bytes(freed)}")
+        except Exception as exc:  # noqa: BLE001
+            say(f"  临时文件：失败（{exc.__class__.__name__}）")
+            report.append({"name": "临时文件", "ok": False})
+            mark("temp", "failed", exc.__class__.__name__)
 
     if tasks.get("dns"):
+        mark("dns", "running", "")
         say("正在刷新 DNS 缓存…")
         ok, msg = flush_dns()
         say(f"  {msg}")
         report.append({"name": "DNS", "ok": ok})
+        mark("dns", "done" if ok else "failed", "已刷新" if ok else "刷新失败")
 
     if tasks.get("power"):
+        mark("power", "running", "")
         say("正在切换电源计划…")
         ok, msg = set_power_plan("high")
         say(f"  {msg}")
         report.append({"name": "电源计划", "ok": ok})
+        mark("power", "done" if ok else "failed", "已切换" if ok else "切换失败")
 
     ok_count = sum(1 for r in report if r["ok"])
     say(f"完成：{ok_count}/{len(report)} 项成功，累计释放 {fmt_bytes(freed_total)}")
-    return {"freed_bytes": freed_total, "steps": report, "ok": ok_count}
+    return {"freed_bytes": freed_total, "steps": report, "ok": ok_count,
+            "total": len(report)}
