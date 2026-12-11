@@ -276,6 +276,13 @@ class _Chevron(QWidget):
         p.end()
 
 
+def connection_badge(row):
+    state = row.get("connected", True)
+    if state is None:
+        return "连接未确认", "gray"
+    return ("已连接", "green") if state else ("未连接", "gray")
+
+
 class DeviceCard(CardWidget):
     """单台设备卡：类别图标、名称、类别/方式、电量、连接状态。点击查看详情。"""
 
@@ -329,8 +336,7 @@ class DeviceCard(CardWidget):
         self.kind.setText(f"{label} · {extra}" if extra else label)
         self.battery.set_level(row.get("battery"))
         self.transport.set_state(transport_text(row), "blue" if is_le(row) else "gray")
-        self.state.set_state("已连接" if row.get("connected", True) else "未连接",
-                             "green" if row.get("connected", True) else "gray")
+        self.state.set_state(*connection_badge(row))
         self.setToolTip(f"{name}\n点击查看详情")
 
 
@@ -537,7 +543,8 @@ class DevicePage(FeaturePage):
             self._show("empty")
             return
         n = len(self.rows)
-        self.summary.setText(f"已连接 {n} 台设备")
+        pending = sum(row.get("connected", True) is None for row in self.rows)
+        self.summary.setText(f"检测到 {n} 台设备 · {pending} 台连接未确认" if pending else f"已连接 {n} 台设备")
         low = [r for r in self.rows if r.get("battery") is not None and r["battery"] < 20]
         self.low_pill.set_state(f"{len(low)} 台电量低", "amber")
         self.low_pill.setVisible(bool(low))
@@ -610,7 +617,7 @@ class DevicePage(FeaturePage):
         dialog.viewLayout.addLayout(head)
         dialog.viewLayout.addSpacing(6)
         fields = {
-            "连接状态": "已连接" if row.get("connected", True) else "未连接",
+            "连接状态": connection_badge(row)[0],
             "连接方式": transport_text(row),
             "设备类别": cat,
             "蓝牙地址": row.get("address") or "—",

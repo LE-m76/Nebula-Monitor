@@ -148,6 +148,96 @@ def _bt_category(row):
     return "other"
 
 
+def _bluetooth_pnp_devices():
+    """通过 PnP 读取当前存在的设备，作为 WinRT 查询失败时的回退。"""
+    script = r'''
+$ErrorActionPreference = 'Continue'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$batKey = '{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2'
+$devs = @(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue |
+    Where-Object { $_.InstanceId -match '^BTH(ENUM|LE)\\Dev_[0-9A-Fa-f]{12}' -and $_.Status -eq 'OK' })
+$battery = @{}
+if ($devs.Count -gt 0) {
+    $ids = [string[]]($devs | ForEach-Object { $_.InstanceId })
+    foreach ($p in (Get-PnpDeviceProperty -InstanceId $ids -KeyName $batKey -ErrorAction SilentlyContinue)) {
+        try {
+            if ($null -ne $p.Data -and [int]$p.Data -ge 0 -and [int]$p.Data -le 100) {
+                $battery[$p.InstanceId.ToLower()] = [int]$p.Data
+            }
+        } catch { }
+    }
+    # 批量查询偶尔会漏掉个别设备，对缺失项再补一次
+    $missing = @($devs | Where-Object { -not $battery.ContainsKey($_.InstanceId.ToLower()) } |
+        ForEach-Object { $_.InstanceId })
+    if ($missing.Count -gt 0 -and $missing.Count -lt $ids.Count) {
+        foreach ($p in (Get-PnpDeviceProperty -InstanceId ([string[]]$missing) -KeyName $batKey -ErrorAction SilentlyContinue)) {
+            try {
+                if ($null -ne $p.Data -and [int]$p.Data -ge 0 -and [int]$p.Data -le 100) {
+                    $battery[$p.InstanceId.ToLower()] = [int]$p.Data
+                }
+            } catch { }
+        }
+    }
+}
+# 设备类别：同一容器下的键盘/鼠标/音频节点能反映这台蓝牙设备到底是什么
+$kindByContainer = @{}
+$interest = @('Keyboard','Mouse','AudioEndpoint','Media','Image','Camera','PortableDevice')
+$typed = @(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue |
+    Where-Object { $interest -contains $_.Class })
+if ($typed.Count -gt 0) {
+    $clsByInst = @{}
+    foreach ($t in $typed) { $clsByInst[$t.InstanceId] = $t.Class }
+    # 复合设备会同时出现键盘/鼠标节点，按优先级取更能代表设备的那一个
+    $rank = @{ 'keyboard' = 5; 'mouse' = 4; 'audioendpoint' = 3; 'media' = 2;
+               'image' = 1; 'camera' = 1; 'portabledevice' = 1 }
+    foreach ($p in (Get-PnpDeviceProperty -InstanceId ([string[]]($typed | ForEach-Object { $_.InstanceId })) `
+            -KeyName 'DEVPKEY_Device_ContainerId' -ErrorAction SilentlyContinue)) {
+        if (-not $p.Data -or -not $clsByInst.ContainsKey($p.InstanceId)) { continue }
+        $cid = $p.Data.ToString().ToLower()
+        $cls = $clsByInst[$p.InstanceId]
+        $cur = $kindByContainer[$cid]
+        if (-not $cur -or $rank[$cls.ToLower()] -gt $rank[$cur.ToLower()]) {
+            $kindByContainer[$cid] = $cls
+        }
+    }
+}
+$containerOf = @{}
+if ($devs.Count -gt 0) {
+    foreach ($p in (Get-PnpDeviceProperty -InstanceId ([string[]]($devs | ForEach-Object { $_.InstanceId })) `
+            -KeyName 'DEVPKEY_Device_ContainerId' -ErrorAction SilentlyContinue)) {
+        if ($p.Data) { $containerOf[$p.InstanceId.ToLower()] = $p.Data.ToString().ToLower() }
+    }
+}
+$rows = @($devs | ForEach-Object {
+    $id = $_.InstanceId
+    $addr = $null
+    if ($id -match 'Dev_([0-9A-Fa-f]{12})') {
+        $hex = $matches[1].ToUpper()
+        $addr = (($hex -split '(.{2})' | Where-Object { $_ }) -join ':')
+    }
+    $transport = if ($id -like 'BTHLE*') { '蓝牙 LE' } else { '经典蓝牙' }
+    $cid = $containerOf[$id.ToLower()]
+    $class = ''
+    if ($cid -and $kindByContainer.ContainsKey($cid)) { $class = $kindByContainer[$cid] }
+    [PSCustomObject]@{name=[string]$_.FriendlyName;transport=$transport;address=$addr;
+                      battery=$battery[$id.ToLower()];class=$class;connected=$null}
+})
+ConvertTo-Json -InputObject $rows -Compress -Depth 4
+'''
+    raw = powershell(script, timeout=20)
+    rows = json.loads(raw or "[]")
+    if isinstance(rows, dict):
+        rows = [rows]
+    seen, result = set(), []
+    for row in rows:
+        key = (row.get("address") or row.get("name") or "").lower()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        result.append(row)
+    return result
+
+
 def bluetooth_devices():
     """枚举当前已连接的蓝牙设备（经典 + LE）。
 
@@ -156,8 +246,14 @@ def bluetooth_devices():
     manufacturer, model, category（headset / speaker / keyboard / mouse / gamepad /
     phone / other）。同一地址的多个端点会合并为一台设备。
     """
-    raw = powershell(_BT_SCRIPT, timeout=75)
-    rows = json.loads(raw or "[]")
+    try:
+        rows = json.loads(powershell(_BT_SCRIPT, timeout=56) or "[]")
+    except (RuntimeError, subprocess.TimeoutExpired, ValueError):
+        rows = _bluetooth_pnp_devices()
+        for row in rows:
+            row["le"] = row.get("transport") == "蓝牙 LE"
+            row["hints"] = [row["class"]] if row.get("class") else []
+            row["connected"] = None
     if isinstance(rows, dict):
         rows = [rows]
     devices = {}
@@ -177,7 +273,7 @@ def bluetooth_devices():
                 previous["transports"].append(t)
     result = []
     for row in devices.values():
-        row["connected"] = True
+        row.setdefault("connected", True)
         row["transport"] = row["transports"][0] if len(row["transports"]) == 1 else "经典 + LE"
         row["category"] = _bt_category(row)
         result.append(row)

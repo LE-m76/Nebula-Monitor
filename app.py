@@ -13,16 +13,24 @@ _INSTANCE_KEY = "NebulaMonitor.SingleInstance"
 
 
 def _notify_running_instance() -> bool:
-    """若已有实例在运行，通知它显示窗口并返回 True。"""
+    """若确有实例在运行，通知它显示窗口并返回 True。
+
+    仅凭 connect 成功不足以下结论：异常退出可能留下同名管道，
+    因此必须收到对端回的 pong 才认定为真实例。
+    """
     sock = QLocalSocket()
     sock.connectToServer(_INSTANCE_KEY)
-    if sock.waitForConnected(300):
-        sock.write(b"show")
-        sock.flush()
-        sock.waitForBytesWritten(300)
-        sock.disconnectFromServer()
-        return True
-    return False
+    if not sock.waitForConnected(300):
+        return False
+    sock.write(b"ping")
+    sock.flush()
+    sock.waitForBytesWritten(300)
+    if not sock.waitForReadyRead(500):
+        sock.abort()
+        return False
+    reply = bytes(sock.readAll()).strip()
+    sock.disconnectFromServer()
+    return reply == b"pong"
 
 
 def main() -> int:
@@ -45,7 +53,10 @@ def main() -> int:
         return 0
     QLocalServer.removeServer(_INSTANCE_KEY)
     server = QLocalServer()
-    server.listen(_INSTANCE_KEY)
+    if not server.listen(_INSTANCE_KEY):
+        # 端口被占但未响应，退化处理：清理后重试一次
+        QLocalServer.removeServer(_INSTANCE_KEY)
+        server.listen(_INSTANCE_KEY)
 
     # 导入放在单实例检查之后，第二个实例无需加载整套界面
     from qfluentwidgets import setThemeColor
@@ -66,9 +77,18 @@ def main() -> int:
 
     def _on_new_connection() -> None:
         conn = server.nextPendingConnection()
-        if conn is not None:
-            conn.readyRead.connect(lambda: (conn.readAll(), window._show_window()))
-            conn.disconnected.connect(conn.deleteLater)
+        if conn is None:
+            return
+
+        def _handle() -> None:
+            data = bytes(conn.readAll())
+            if b"ping" in data:
+                conn.write(b"pong")
+                conn.flush()
+            window._show_window()
+
+        conn.readyRead.connect(_handle)
+        conn.disconnected.connect(conn.deleteLater)
 
     server.newConnection.connect(_on_new_connection)
 

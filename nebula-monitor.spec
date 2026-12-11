@@ -49,6 +49,7 @@ a = Analysis(
         'ui.widgets.donut_chart',
         'ui.widgets.core_bars',
         'ui.widgets.components',
+        'ui.widgets.device_card',
         'ui.widgets.icons',
         'ui.widgets.toggle',
         'ui.widgets.check',

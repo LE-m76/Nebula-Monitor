@@ -156,6 +156,17 @@ class Features(unittest.TestCase):
                 updates.stage_update({**asset, "sha256": "0"*64}, opener=open_fixture)
             self.assertEqual(temp.call_count, 2)
 
+    def test_bluetooth_falls_back_without_claiming_a_connection(self):
+        from core.windows_tools import bluetooth_devices
+        rows = [{"name": "演示鼠标", "address": "02:00:00:00:00:12", "transport": "蓝牙 LE",
+                 "class": "Mouse", "battery": 0}]
+        with patch("core.windows_tools.powershell", side_effect=RuntimeError("WinRT timed out")), \
+             patch("core.windows_tools._bluetooth_pnp_devices", return_value=rows):
+            result = bluetooth_devices()
+        self.assertIsNone(result[0]["connected"])
+        self.assertEqual(result[0]["category"], "mouse")
+        self.assertEqual(result[0]["battery"], 0)
+
     def test_update_policy_restores_previous_value(self):
         import uuid
         import winreg
