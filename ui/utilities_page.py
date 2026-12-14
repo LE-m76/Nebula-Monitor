@@ -24,19 +24,25 @@ from ui.tools.services import AwakeService, ReminderService, fmt_left_short
 
 # (key, 分组, 标题, 图标, 说明, 搜索关键词, 视图 "模块:类" 或 None 表示直接执行的动作)
 TOOLS = (
-    ("convert", "图片与文件", "图片转换", FIF.IMAGE_EXPORT, "批量转换 PNG / JPG / WEBP 等格式，调整质量与尺寸",
+    ("translate", "文字与图片", "翻译", FIF.LANGUAGE, "Ctrl+Alt+Q 截图翻译，也可输入文字或粘贴图片",
+     "翻译 文字 图片 截图 识别 剪贴板 translate translation OCR", "ui.tools.translate_view:TranslateView"),
+    ("ocr", "文字与图片", "文字提取", FIF.CLIPPING_TOOL, "在本机识别截图或图片中的文字，支持复制",
+     "识图 截屏 文字提取 识别 OCR", "ui.tools.ocr_view:OcrView"),
+    ("clipboard", "文字与图片", "剪贴板管理", FIF.PASTE, "记录、搜索和收藏本次运行中复制的文字与图片",
+     "粘贴 剪贴板 剪切板 历史 收藏 clipboard", "ui.tools.clipboard_view:ClipboardView"),
+    ("convert", "文字与图片", "图片转换", FIF.IMAGE_EXPORT, "批量转换 PNG / JPG / WEBP 等格式，调整质量与尺寸",
      "格式 压缩 webp jpg png convert", "ui.tools_page:ImageConversionPanel"),
-    ("image", "图片与文件", "图片处理", FIF.PHOTO, "裁剪、旋转、添加文字水印，实时预览并去除 EXIF",
+    ("image", "文字与图片", "图片处理", FIF.PHOTO, "裁剪、旋转、添加文字水印，实时预览并去除 EXIF",
      "裁剪 旋转 水印 exif crop", "ui.tools.file_views:ImageView"),
-    ("hash", "图片与文件", "文件校验", FIF.FINGERPRINT, "计算 SHA-256 / MD5 等校验值并与预期值比对",
+    ("hash", "文件管理", "文件校验", FIF.FINGERPRINT, "计算 SHA-256 / MD5 等校验值并与预期值比对",
      "哈希 hash sha md5 校验 完整性", "ui.tools.file_views:HashView"),
-    ("rename", "图片与文件", "批量重命名", FIF.EDIT, "查找替换、前后缀与序号，预览确认后再执行",
+    ("rename", "文件管理", "批量重命名", FIF.EDIT, "查找替换、前后缀与序号，预览确认后再执行",
      "改名 rename 序号 前缀", "ui.tools.file_views:RenameView"),
-    ("listing", "图片与文件", "目录清单", FIF.DOCUMENT, "生成文件夹目录树，复制或导出为文本",
+    ("listing", "文件管理", "目录清单", FIF.DOCUMENT, "生成文件夹目录树，复制或导出为文本",
      "目录 树 tree 导出 列表", "ui.tools.file_views:ListingView"),
-    ("owners", "图片与文件", "文件占用", FIF.SEARCH, "查找正在使用某个文件的程序",
+    ("owners", "文件管理", "文件占用", FIF.SEARCH, "查找正在使用某个文件的程序",
      "占用 锁定 解锁 删除不了 lock", "ui.tools.file_views:OwnersView"),
-    ("floating", "桌面与系统", "性能浮窗", FIF.SPEED_HIGH, "在桌面置顶显示 CPU、内存与实时网速",
+    ("floating", "桌面与系统", "性能浮窗", FIF.SPEED_HIGH, "显示或隐藏浮窗，右键可自定义指标和排列顺序",
      "悬浮窗 浮窗 置顶 监控", None),
     ("color", "桌面与系统", "屏幕取色", FIF.PALETTE, "拾取屏幕任意颜色，复制 HEX / RGB / HSL",
      "颜色 取色 hex rgb 吸管", "ui.tools.desktop_views:ColorView"),
@@ -49,7 +55,7 @@ TOOLS = (
     ("reminder", "桌面与系统", "计时提醒", FIF.STOP_WATCH, "倒计时、番茄钟与重复休息提醒",
      "倒计时 计时 番茄 提醒 闹钟", "ui.tools.desktop_views:ReminderView"),
 )
-GROUP_ORDER = ("图片与文件", "桌面与系统")
+GROUP_ORDER = ("文字与图片", "文件管理", "桌面与系统")
 MAX_RECENT = 4
 TILE_MIN = 280
 
@@ -107,7 +113,7 @@ class UtilitiesPage(FeaturePage):
     topmost_changed = Signal()
 
     def __init__(self, parent=None):
-        super().__init__("utilities", "实用工具", "文件、图片、桌面与系统小工具", parent)
+        super().__init__("utilities", "实用工具", "翻译、文件、图片、桌面与系统小工具", parent)
         self.status.hide()
         self.meta = {t[0]: t for t in TOOLS}
         # 有详细视图的工具（动作类磁贴如「性能浮窗」不在其中）
@@ -118,6 +124,7 @@ class UtilitiesPage(FeaturePage):
         self.catalog_scroll = 0
         self.recent: list[str] = self._load_recent()
         self.hotkey = None
+        self.clipboard_history = getattr(self.window(), "clipboard_history", None)
         self._left_page = False
 
         # 页面级服务
@@ -261,6 +268,9 @@ class UtilitiesPage(FeaturePage):
             fl = getattr(self.window(), "floating", None)
             if fl is not None and fl.isVisible():
                 return "显示中", "green"
+        if key == "clipboard" and getattr(self, "clipboard_history", None) is not None:
+            if self.clipboard_history.enabled:
+                return "记录中", "blue"
         return "", "gray"
 
     def _update_chips(self, *_):
@@ -301,9 +311,9 @@ class UtilitiesPage(FeaturePage):
         self._show_panel(panel)
         self._remember(key)
         self._update_chips()
+        self.back_btn.setFocus()
         if hasattr(panel, "on_enter"):
             panel.on_enter()
-        self.back_btn.setFocus()
 
     def show_catalog(self):
         self._leave_current()
@@ -411,6 +421,8 @@ class UtilitiesPage(FeaturePage):
         if self.hotkey is not None and self.hotkey.enabled:
             return False
         for view in self._views():
+            if hasattr(view, "can_release") and not view.can_release():
+                return False
             if getattr(view, "picking", False):
                 return False
             if any(w.isRunning() for w in getattr(view, "_tasks", []) + getattr(view, "_workers", [])):

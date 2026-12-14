@@ -2,12 +2,13 @@
 
 - 首次枚举可能需要 30 秒左右：显示骨架占位，完成后渲染设备卡片网格。
 - 页面可见时每 30 秒自动刷新；刷新时原地更新卡片，不重建控件。
-- 结果缓存在模块级，页面被主窗口回收重建后可立即显示上次的列表。
+- 与低电量提醒共用会话缓存，页面回收后无需重复查询。
 """
 from __future__ import annotations
 
 import time
-from datetime import datetime
+from functools import partial
+from threading import Event
 
 from PySide6.QtCore import Qt, QTimer, QUrl, QRectF, QPointF, QSize
 from PySide6.QtGui import QDesktopServices, QPainter, QColor, QFont, QPen, QPainterPath
@@ -15,19 +16,18 @@ from PySide6.QtWidgets import QApplication, QHBoxLayout, QVBoxLayout, QWidget, Q
 from qfluentwidgets import (
     BodyLabel, CaptionLabel, CardWidget, FluentIcon as FIF, IndeterminateProgressRing,
     MessageBoxBase, PrimaryPushButton, PushButton, SimpleCardWidget, SubtitleLabel,
-    isDarkTheme, qconfig,
+    isDarkTheme, qconfig, SwitchButton,
 )
 
-from core.windows_tools import bluetooth_devices, bluetooth_radio_state
+from core.windows_tools import bluetooth_radio_state
+from core.config import get_settings
+from ui.bluetooth_monitor import BluetoothMonitor, device_key, known_level
 from ui.common import Card, KeyValueGrid, StatusPill, notify
 from ui.feature_base import FeaturePage
 from ui.storage_page import ResponsiveGrid
 from ui.widgets import ElidedCaptionLabel, ElidedStrongLabel, num_font, resolve_color, ui_font
 
 REFRESH_MS = 30000
-
-# 上次枚举结果（页面被回收重建后立即显示）
-_CACHE: dict = {"rows": None, "seen_at": "", "ts": 0.0}
 
 CATEGORIES = {
     "headset": ("耳机", "CHART_MEM"),
@@ -38,10 +38,6 @@ CATEGORIES = {
     "phone": ("手机", "CHART_NET_DOWN"),
     "other": ("蓝牙设备", "PRIMARY"),
 }
-
-
-def device_key(row: dict) -> str:
-    return row.get("address") or row.get("device_id") or row.get("name") or ""
 
 
 def is_le(row: dict) -> bool:
@@ -393,6 +389,15 @@ class DevicePage(FeaturePage):
         self._cards: dict[str, DeviceCard] = {}
         self._loading = False
         self._radio = None
+        self._stop_query = Event()
+        self.monitor = getattr(self.window(), "bluetooth", None) or BluetoothMonitor(self)
+        self.monitor.started.connect(self._started)
+        self.monitor.updated.connect(self._loaded)
+        self.monitor.failed.connect(self._failed)
+        self.alert_switch = SwitchButton()
+        self.alert_switch.checkedChanged.connect(self._toggle_alerts)
+        self.actions.insertWidget(0, self.alert_switch)
+        self.sync_alerts()
 
         self._build_header()
         self.skeleton = ResponsiveGrid(300, 4, 12)
@@ -413,10 +418,30 @@ class DevicePage(FeaturePage):
         self._pulse.timeout.connect(self._tick_pulse)
         self._pulse_t = 0.0
 
-        if _CACHE["rows"] is not None:
-            self._apply(_CACHE["rows"], _CACHE["seen_at"])
+        if self.monitor.rows is not None:
+            self._apply(self.monitor.rows, self.monitor.seen_at)
         else:
             self._show("loading")
+        if self.monitor.busy:
+            self._started()
+
+    def _toggle_alerts(self, enabled):
+        settings = get_settings()
+        settings.bluetooth_alerts = enabled
+        settings.save()
+        self.monitor.configure(enabled, settings.bluetooth_threshold)
+        page = getattr(self.window(), "page", lambda _: None)("settings")
+        if page is not None:
+            page.load_values()
+
+    def sync_alerts(self):
+        cfg = get_settings()
+        self.alert_switch.blockSignals(True)
+        self.alert_switch.setOnText(f"低电量提醒 ≤ {cfg.bluetooth_threshold}%")
+        self.alert_switch.setOffText("低电量提醒")
+        self.alert_switch.setChecked(cfg.bluetooth_alerts)
+        self.alert_switch.setToolTip("开启后每 5 分钟检查一次，阈值可在设置中调整")
+        self.alert_switch.blockSignals(False)
 
     def _build_header(self) -> None:
         head = Card(padding=18, spacing=0)
@@ -484,27 +509,32 @@ class DevicePage(FeaturePage):
 
     # ------------------------------------------------------------ 刷新
     def refresh(self) -> None:
-        if self._loading:
+        if self._loading or self._stop_query.is_set():
             return
+        self.monitor.refresh()
+
+    def _started(self):
         self._set_busy(True)
         if self.rows:
             self.sub.setText("正在刷新…")
-        self.run(bluetooth_devices, self._loaded, on_error=self._failed)
 
     def _loaded(self, rows) -> None:
+        if self._stop_query.is_set():
+            return
         self._set_busy(False)
-        seen_at = datetime.now().strftime("%H:%M:%S")
-        rows = list(rows or [])
-        _CACHE.update(rows=rows, seen_at=seen_at, ts=time.monotonic())
-        self._apply(rows, seen_at)
-        if not rows:
-            self.run(bluetooth_radio_state, self._radio_loaded, on_error=lambda _m: None)
+        self._apply(rows, self.monitor.seen_at)
+        if not rows and self.isVisible():
+            self.run(partial(bluetooth_radio_state, cancel=self._stop_query),
+                     self._radio_loaded, on_error=lambda _m: None)
 
     def _failed(self, msg: str) -> None:
+        if self._stop_query.is_set():
+            return
         self._set_busy(False)
         if self.rows:
-            self.sub.setText(f"刷新失败，显示的是 {_CACHE['seen_at']} 的结果")
-            notify(self, "warning", "刷新蓝牙设备失败", msg)
+            self.sub.setText(f"刷新失败，显示的是 {self.monitor.seen_at} 的结果")
+            if self.isVisible():
+                notify(self, "warning", "刷新蓝牙设备失败", msg)
             return
         self.summary.setText("无法读取蓝牙设备")
         self.sub.setText("Windows 设备查询失败")
@@ -545,7 +575,8 @@ class DevicePage(FeaturePage):
         n = len(self.rows)
         pending = sum(row.get("connected", True) is None for row in self.rows)
         self.summary.setText(f"检测到 {n} 台设备 · {pending} 台连接未确认" if pending else f"已连接 {n} 台设备")
-        low = [r for r in self.rows if r.get("battery") is not None and r["battery"] < 20]
+        low = [r for r in self.rows if (level := known_level(r)) is not None
+               and level <= self.monitor.threshold]
         self.low_pill.set_state(f"{len(low)} 台电量低", "amber")
         self.low_pill.setVisible(bool(low))
 
@@ -572,9 +603,12 @@ class DevicePage(FeaturePage):
     # ------------------------------------------------------------ 生命周期
     def showEvent(self, e) -> None:
         super().showEvent(e)
-        stale = _CACHE["rows"] is None or time.monotonic() - _CACHE["ts"] > REFRESH_MS / 1000 - 1
+        self.sync_alerts()
+        stale = self.monitor.rows is None or time.monotonic() - self.monitor.timestamp > REFRESH_MS / 1000 - 1
         if stale:
             self.refresh()
+        elif self.monitor.rows:
+            self._apply(self.monitor.rows, self.monitor.seen_at)
         self.timer.start()
         self._update_pulse()
         if self._loading:
@@ -587,6 +621,9 @@ class DevicePage(FeaturePage):
         super().hideEvent(e)
 
     def shutdown(self) -> None:
+        self._stop_query.set()
+        if self.monitor.parent() is self:
+            self.monitor.shutdown()
         self.timer.stop()
         self._pulse.stop()
 

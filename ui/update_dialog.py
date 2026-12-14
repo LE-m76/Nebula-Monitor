@@ -123,4 +123,4 @@ class UpdateDialog(MessageBoxBase):
         if not self.release_button.isVisible() and updates.RELEASE_ROOT:
             self.release_button.setVisible(True)
             if not self.details:
-                self.details = {"url": updates.RELEASE_ROOT + "latest"}
+                self.details = {"url": updates.RELEASE_ROOT + "latest", "new": False, "asset": None}

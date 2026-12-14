@@ -1,23 +1,65 @@
 # Nebula Monitor · 星云监控
 
-轻量 Windows 系统监控与清理工具，支持 CPU、GPU、网络和蓝牙电量监控，并内置桌面与文件工具。
-
-[下载 Windows x64 便携版](https://github.com/LE-m76/Nebula-Monitor/releases/latest)
+面向 Windows 10 / 11 的桌面监控工具。查看 CPU、显卡、内存和网速，定位占用带宽的进程，检查电池健康度，也可以随时截图翻译或提取文字。
 
 ![Python](https://img.shields.io/badge/Python-3.12%20CI-3776AB?logo=python&logoColor=white)
 ![PySide6](https://img.shields.io/badge/PySide6-6.x-41CD52?logo=qt&logoColor=white)
 ![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0078D6?logo=windows&logoColor=white)
 ![License](https://img.shields.io/badge/License-GPLv3-blue)
 
----
-
-## 界面预览
-
-以下为 v2.3.3 界面。设备、网络地址、测速结果和采样记录采用示例数据。
+**[下载 v2.5.0 便携版（Windows x64 ZIP）](https://github.com/LE-m76/Nebula-Monitor/releases/download/v2.5.0/Nebula-Monitor-2.5.0-windows-x64.zip)** · [最新发布与单文件 EXE](https://github.com/LE-m76/Nebula-Monitor/releases/latest) · [界面预览](#界面预览) · [从源码运行](#从源码运行)
 
 | 系统概览（浅色） | 系统概览（深色） |
 | --- | --- |
 | ![浅色概览](docs/screenshots/overview.png) | ![深色概览](docs/screenshots/overview-dark.png) |
+
+## 下载与升级
+
+- **首次使用**　解压便携包，双击 `Nebula-Monitor-2.5.0.exe`。也可以从发布页直接下载 `Nebula.Monitor.exe`。两种方式任选其一，无需安装 Python。
+- **升级旧版**　在「设置 → 检查更新」查看版本说明，选择「下载并安装」。若手动升级，请先右键托盘图标选择「退出」，再运行新版。程序只允许一个实例运行。
+- **校验便携包**　在下载目录运行下面的 PowerShell 命令，将结果与 [SHA256SUMS-2.5.0.txt](https://github.com/LE-m76/Nebula-Monitor/releases/download/v2.5.0/SHA256SUMS-2.5.0.txt) 中的 ZIP 校验值对照。
+
+```powershell
+Get-FileHash .\Nebula-Monitor-2.5.0-windows-x64.zip -Algorithm SHA256
+```
+
+## v2.5.0 新功能
+
+自上一正式版 [v2.3.3](https://github.com/LE-m76/Nebula-Monitor/releases/tag/v2.3.3) 以来，新增以下功能。
+
+| 功能 | 在哪里使用 |
+| --- | --- |
+| 文字与图片翻译 | 在「实用工具 → 翻译」输入原文，或打开、拖入、粘贴一张图片。校对文字后按 `Ctrl+Enter` 翻译，可选择 14 种语言，支持交换语言、复制译文和取消任务。 |
+| 截图翻译 | 在主窗口按 `Ctrl+Alt+Q`，或从托盘菜单选择「截图翻译」。拖动框选后按 Enter 确认，Esc 或右键取消。在「设置 → 监控」开启全局快捷键后，也可从其他应用调用。 |
+| 文字提取 | 在「实用工具 → 文字提取」框选屏幕、打开或拖入图片，或按 `Ctrl+V` 粘贴。Windows 在本机识别，可直接编辑和复制结果。 |
+| 剪贴板管理 | 在「实用工具 → 剪贴板管理」手动记录当前内容，或开启自动记录。支持搜索、筛选、收藏、双击复制，文字可转到翻译，图片可转到文字提取。 |
+| 电池管理 | 在侧栏或概览进入。显示电量、充放电功率、预计续航或充满时间、循环次数、设计容量和健康度。 |
+| 硬件信息 | 在侧栏进入，或点击概览底部的「系统信息」。可复制主板、CPU、显卡、内存、硬盘和显示器配置摘要。 |
+| 进程网速 | 在「网络」或「进程管理」点击「进程网速」。按实时网速、下载、上传或累计流量排行，每 2 秒更新。离开进程页即结束统计。 |
+| 蓝牙低电量提醒 | 在「设备」开启提醒，在「设置 → 告警」调整阈值。默认 20%，仅提醒确认已连接且有电量数据的设备。后台每 5 分钟检查一次，打开设备页时每 30 秒刷新。 |
+| 浮窗布局 | 右键性能浮窗选择「自定义指标与顺序」，或在「设置 → 监控」自定义。支持紧凑横条和详细曲线，可调整 CPU、内存、GPU、网络和磁盘的显示顺序。 |
+
+本版还修复了首次切换页面时提示框闪现、进程排序异常，以及图片格式、旋转角度和文件哈希算法切换不生效的问题。进程表只绘制可见行，网络连接和工具按需加载。手动暂停监控后，系统采样和历史写入一并暂停。
+
+## 界面预览
+
+本页 24 张截图均来自 v2.5.0，使用示例数据。点击图片可查看大图。
+
+| 实用工具 | 图片识别与翻译 |
+| --- | --- |
+| ![分组工具卡片](docs/screenshots/tools.png) | ![框选截图后自动识别并翻译](docs/screenshots/translate.png) |
+
+| 本地文字提取 | 剪贴板管理 |
+| --- | --- |
+| ![从图片提取可编辑文字](docs/screenshots/ocr.png) | ![搜索、收藏、复制和转到翻译](docs/screenshots/clipboard.png) |
+
+| 电池管理 | 硬件信息 |
+| --- | --- |
+| ![充放电功率、容量和健康度](docs/screenshots/battery.png) | ![电脑型号和各部件配置](docs/screenshots/hardware.png) |
+
+| 进程网速 | 浮窗布局 |
+| --- | --- |
+| ![按进程查看网络流量](docs/screenshots/traffic.png) | ![选择浮窗指标并调整顺序](docs/screenshots/floating-layout.png) |
 
 | 网络监控 | 蓝牙设备 |
 | --- | --- |
@@ -39,21 +81,42 @@
 | --- | --- |
 | ![清理](docs/screenshots/clean.png) | ![优化](docs/screenshots/optimize.png) |
 
-| 实用工具 | 图片转换 |
+| 图片转换 | 性能浮窗 |
 | --- | --- |
-| ![可搜索的分组工具卡片](docs/screenshots/tools.png) | ![图片转换及输出设置](docs/screenshots/image-convert.png) |
+| ![图片转换及输出设置](docs/screenshots/image-convert.png) | ![桌面性能浮窗](docs/screenshots/floating.png) |
 
 | 设置 | 检查更新 |
 | --- | --- |
 | ![设置](docs/screenshots/settings.png) | ![设置页的 GitHub 更新弹窗](docs/screenshots/update-dialog.png) |
 
-**性能浮窗**
+## 日常使用
 
-![桌面性能浮窗](docs/screenshots/floating.png)
+| 想做什么 | 操作 |
+| --- | --- |
+| 查看系统负载 | 在概览查看 CPU 各核心、显存、内存、磁盘读写和网络曲线。点击卡片进入相应详情，或在标题栏打开性能浮窗。 |
+| 找出占用资源的进程 | 在进程管理页按 `Ctrl+F`，输入名称、路径或 PID。可按 CPU 或内存排序，右键查看文件位置。 |
+| 排查网络 | 在「网络 → 网络连接」双击连接定位进程。打开「网络工具」可运行诊断、测速、刷新 DNS 缓存、续租 IPv4 地址或比较公共 DNS 响应时间。 |
+| 管理设备 | 点击蓝牙设备卡片，查看连接方式、地址、电量和最近读取时间。部分设备还会提供制造商与型号。 |
+| 找出大文件 | 在「空间分析」选择磁盘或文件夹，查看目录占比和大文件。扫描可以中止，已有结果仍可浏览。 |
+| 回看性能变化 | 在「历史记录」选择时间范围，查看趋势和清理记录，或将采样数据导出为 CSV。 |
+| 清理与优化 | 在「清理」查看内存状态、扫描并选择磁盘缓存。在「系统优化」按需选择释放内存、清理临时文件、刷新 DNS 或切换电源计划。 |
+| 管理启动项 | 在「启动项」查看、禁用或恢复开机启动的程序。在「设置」中可单独调整星云监控的自启、托盘和资源告警。 |
+| 处理文件与图片 | 在「实用工具」搜索图片转换、图片处理、文件校验、批量重命名、目录清单或文件占用。批量转换支持 PNG、JPEG、WebP、BMP、TIFF，可调整质量与长边。 |
+| 使用桌面工具 | 从「实用工具」打开屏幕取色、保持唤醒、窗口置顶、音频输出切换或计时提醒。 |
 
----
+## 隐私与使用范围
 
-## 功能
+- Windows 在本机识别图片，缺少识别语言时可在 Windows「时间和语言」中安装相应的文字识别组件。只需提取文字时，使用「文字提取」即可离线完成。
+- 翻译需联网。点击翻译或确认截图选区后，应用将原文分段发送给 [MyMemory](https://mymemory.translated.net/doc/spec.php)，图片留在本机。每次最多输入 5,000 字符，匿名请求受[服务额度](https://mymemory.translated.net/doc/usagelimits.php)限制。请勿提交敏感文字。
+- 剪贴板自动记录默认关闭，仅记录开启后复制的内容。历史和收藏合计最多 50 条、48 MB，退出程序时清空。复制敏感内容前请暂停记录。清理历史不会改变 Windows 系统剪贴板。
+- 进程统计包含 TCP 和 UDP 的本机回环流量。榜单仅列正在运行的进程，本次会话总量包含已退出进程的流量。Windows 拒绝读取网络事件时会提示原因，并尝试显示已建立的 TCP 连接数。
+- 部分电池和硬件指标取决于驱动上报。电池健康度为充满容量与设计容量之比，续航和充满时间会随功耗变化。无电池的设备会显示说明。
+- 截图每次可在一块显示器上框选一个区域。打开图片支持 PNG、JPEG、BMP、WebP、GIF 和 TIFF，单张上限 32 MB、4,000 万像素。
+- 设置、性能记录和清理记录保存在本机。手动测速会传输测试数据，DNS 优选会查询公共解析服务，检查更新会连接 GitHub。
+- 清理前请核对勾选项目，尤其是回收站和旧版 Windows 备份。更改 Windows 自动更新策略需管理员权限，可在「系统优化」恢复之前的策略。此操作独立于一键优化。
+
+<details>
+<summary>查看 v2.3.3 及更早版本的更新记录</summary>
 
 ### v2.3.3
 
@@ -96,77 +159,11 @@
 
 完整入口、兼容范围和验证说明见 [2.2 功能说明](docs/FEATURES_2_2.md)。
 
-### 系统概览
-- KPI 卡片：CPU、内存、系统盘、GPU、网络，每张带状态标签与迷你趋势线
-- 处理器 / 显卡 / 内存详情卡：仪表 + 规格信息 + 带坐标轴的历史曲线（悬停查看数值）
-- CPU 各核心：网格小卡片，每个逻辑核心显示实时占用与历史曲线，列数随窗口宽度自适应
-- 网络上下行与磁盘读写速率曲线
-- 磁盘分区容量条（占用越高越警示）+ 系统信息、开机时长
+</details>
 
-### 进程管理
-- 进程总数、总 CPU、总内存汇总卡片
-- 全部进程列表：程序图标、路径、内嵌占用条；按内存 / CPU / 名称排序，按名称或 PID 搜索
-- CPU 按整机占比换算，读数与任务管理器一致
-- 页面可见时每 2.5 秒自动刷新，保留选中项与滚动位置
-- 右键菜单：结束进程、打开文件位置、复制 PID / 名称 / 路径；结束进程带确认，系统关键进程受保护
+## 从源码运行
 
-### 清理
-- **内存释放**（参考 Mem Reduct 机制，不结束任何进程）
-  - 裁剪进程工作集（`EmptyWorkingSet`）
-  - 通过 `NtSetSystemInformation` 清理待机列表、修改页、合并列表与系统缓存
-  - 清理系统文件缓存（`SetSystemFileCacheSize`）
-  - 以管理员运行时自动启用所需特权；非管理员运行时自动降级并提示
-- **磁盘清理**：用户/系统临时文件、缩略图、图标缓存、浏览器 Cache（Edge / Chrome 全部配置文件与 Firefox）、显卡着色器缓存、字体缓存、Windows 更新缓存、传递优化、开发工具缓存（npm / pip / Yarn / uv / pnpm）、系统日志、崩溃转储、预读取文件、旧版本 Windows 备份与回收站；按「安全 / 需注意 / 不可恢复」分级，不可逆项默认不勾选并单独警告
-- 后台并行扫描与清理，逐项显示进度，清理后在页面内保留释放量与跳过原因，并自动重新扫描
-- 右侧磁盘空间卡片实时显示各分区占用
-
-### 系统优化
-- 一键优化：释放内存、清理临时文件、刷新 DNS、切换高性能电源，可自由勾选，每步显示状态，日志可折叠
-- 电源计划一键切换（平衡 / 高性能 / 节能）
-- 当前状态：内存占用、系统盘可用、开机自启、系统版本、运行时长
-- 快速打开 Windows 存储设置 / 启动应用设置
-
-### 实用工具
-- 图片格式批量转换：PNG / JPEG / WEBP / BMP / TIFF
-- 支持拖入文件或整个文件夹、递归扫描、质量与长边限制、可选保留 EXIF
-- 文件列表带缩略图与逐个转换状态，可随时停止
-- 不覆盖原文件，重名自动追加序号
-
-### 设置与托盘
-- 主题（浅色 / 深色 / 跟随系统）、强调色、云母效果、窗口不透明度；左侧导航底部可一键切换深浅色
-- 刷新间隔、历史点数、界面动画、窗口隐藏时暂停采集
-- 资源告警：CPU / 内存 / 系统盘超过阈值时托盘提醒
-- 开机自启、启动最小化到托盘、关闭窗口不退出
-- 内存清理项与自动清理阈值、磁盘清理项默认勾选
-- 单击托盘图标切换显示，右键菜单可显示窗口 / 立即释放内存 / 暂停监控 / 退出
-- 单实例运行：重复启动会唤起已有窗口
-- 所有改动即时生效并自动保存
-
----
-
-## 性能设计
-
-Windows 上逐个进程读取内存需要 `OpenProcess`，主线程做必然掉帧，所以：
-
-- **采集线程分级采样**：CPU/内存每轮，GPU 每 2 轮，磁盘每 3 轮，系统信息每 10 轮
-- **进程枚举与磁盘扫描都在后台线程**，结果回来再填表，界面不阻塞
-- 概览页控件复用，磁盘行只在分区变化时重建；进度条、核心网格均为单控件自绘，不触发样式重算
-- 内存释放、扫描、清理、优化、图片转换全部在后台线程执行
-- 页面按需创建，只打开概览时不必付出全部构造成本
-- **闲置页面自动回收**：5 分钟未打开的页面会被销毁；隐藏到托盘 45 秒后只保留概览，并把空闲内存交还系统（实测从约 150 MB 降到约 45 MB）。有任务在跑或有计时、保持唤醒等状态的页面不会被回收
-- **后台低频采集**：主窗口和浮窗都不可见时，采集间隔拉长到至少 5 秒，跳过 GPU 与系统信息，只保留托盘提示、告警、自动清理和历史记录所需数据
-- 内存数据一次 `GlobalMemoryStatusEx` 取齐（约 0.04 毫秒），避免 `psutil.swap_memory()` 首次调用卡顿 0.3 秒
-- 各页面的定时刷新只在页面可见时运行
-- 静态信息（CPU 型号、核心数、NVML 句柄）只读一次并缓存，CPU 频率每 5 秒刷新一次
-- 仪表盘可关闭动画直接跳变，进一步降低 CPU 占用
-
----
-
-## 快速开始
-
-**直接运行**：从 [GitHub Releases](https://github.com/LE-m76/Nebula-Monitor/releases/latest) 下载 Windows x64 便携包，解压后打开 EXE。升级时先从托盘退出旧版。
-
-**从源码运行**：在 Windows 上安装 Python。构建工作流使用 Python 3.12。
+在 Windows 上安装 Git 和 Python。GitHub Actions 使用 Python 3.12 构建。
 
 ```powershell
 git clone https://github.com/LE-m76/Nebula-Monitor.git
@@ -177,11 +174,24 @@ python -m venv .venv
 .venv\Scripts\python.exe run.py
 ```
 
-冒烟测试（离屏渲染全部页面的浅色 / 深色截图）：
+### 测试
 
-```bash
-.venv\Scripts\python.exe tools\smoke_test.py 输出目录
+在项目根目录运行页面交互测试和离屏截图测试。后者会使用当前电脑的监控数据，请在分享截图前检查内容。
+
+```powershell
+.venv\Scripts\python.exe tools\test_feature_ui.py
+.venv\Scripts\python.exe tools\smoke_test.py .\build\smoke
 ```
+
+### 打包单文件 EXE
+
+```powershell
+.venv\Scripts\python.exe -m pip install pyinstaller
+.venv\Scripts\python.exe tools\build_icon.py
+.venv\Scripts\python.exe -m PyInstaller --noconfirm nebula-monitor.spec
+```
+
+生成的 `dist\Nebula Monitor.exe` 可以直接运行。单文件程序启动时会解压运行所需的组件。
 
 ## 技术栈
 
@@ -191,23 +201,31 @@ python -m venv .venv
 | 数据采集 | psutil 读取 CPU、内存、磁盘、进程和网络。nvidia-ml-py 通过 NVML 读取 NVIDIA GPU 数据。 |
 | Windows 集成 | ctypes 调用 Win32 API，winreg 管理启动项和本机更新策略。蓝牙使用 PowerShell 查询 WinRT 和 PnP，音频切换使用 Pycaw 与 comtypes 访问 Windows Core Audio。 |
 | 网络与空间分析 | socket 测量 DNS 查询往返时间，HTTPS 请求用于网络测速，os.scandir 用于可中止的目录扫描。 |
+| 进程网速 | 按需开启独立的 Windows ETW 实时会话，按进程 ID 汇总收发字节，不保存数据包内容。 |
+| 硬件与电池 | Windows CIM、WinRT BatteryReport 和系统电源 API 提供配置与电池状态。 |
+| 截图与剪贴板 | Qt QScreen 读取单屏图像，QClipboard 管理会话记录，RegisterHotKey 按用户设置注册快捷键。 |
 | 本地存储 | JSON 保存设置，SQLite 保存性能和清理记录，CSV 用于导出性能数据。 |
 | 图片处理 | Pillow 负责转换、裁剪、旋转和水印。Qt QImageReader 读取缩略图。 |
+| 翻译 | Windows.Media.Ocr 在本机提取文字，Python urllib 通过 HTTPS 查询 MyMemory。 |
 | 构建与发布 | PyInstaller 打包为单文件 EXE，GitHub Actions 从版本标签构建 Windows 发布附件。 |
 
-## 打包为单文件 exe
+## 性能设计
 
-```powershell
-.venv\Scripts\python.exe -m pip install pyinstaller
-.venv\Scripts\python.exe tools\build_icon.py
-.venv\Scripts\python.exe -m PyInstaller --noconfirm nebula-monitor.spec
-```
+- 前台每轮采集 CPU 和内存，每 2 轮采集 GPU，每 3 轮采集磁盘，每 10 轮采集系统信息。
+- **进程枚举与磁盘扫描都在后台线程**，完成后更新界面
+- 概览页控件复用，磁盘行只在分区变化时重建；进度条、核心网格均为单控件自绘，不触发样式重算
+- 内存释放、扫描、清理、优化、图片转换全部在后台线程执行
+- 页面按需创建，只打开概览时不必付出全部构造成本
+- 每分钟检查一次，回收闲置超过 90 秒的页面。主窗口和浮窗都隐藏 45 秒后，提前回收可释放的页面。保留概览、后台任务、计时提醒、保持唤醒和未清空的翻译草稿
+- 概览离开前台后只更新曲线数据，返回时刷新最新读数。缓存分区和网卡信息，概览与网络页复用同一轮流量计数
+- 主窗口和浮窗都不可见时，采集间隔拉长到至少 5 秒，跳过 GPU 与系统信息，只保留托盘提示、告警、自动清理和历史记录所需数据
+- 内存数据一次 `GlobalMemoryStatusEx` 取齐（约 0.04 毫秒），避免 `psutil.swap_memory()` 首次调用卡顿 0.3 秒
+- 各页面的定时刷新只在页面可见时运行
+- 静态信息（CPU 型号、核心数、NVML 句柄）只读一次并缓存，CPU 频率每 5 秒刷新一次
+- 仪表盘可关闭动画直接跳变，进一步降低 CPU 占用
 
-产物：`dist\Nebula Monitor.exe`，免安装。单文件每次启动需自解压，首次打开几秒属正常。
-
----
-
-## 目录结构
+<details>
+<summary>查看项目目录结构</summary>
 
 ```
 nebula-monitor/
@@ -220,6 +238,9 @@ nebula-monitor/
 │   ├── gpu_stats.py        # NVML 显卡占用与显存
 │   ├── network.py          # 网卡速度与连接列表
 │   ├── network_tools.py    # 诊断、测速与 DNS 排名
+│   ├── process_traffic.py  # 按进程统计 TCP / UDP 收发量
+│   ├── hardware.py         # 只读硬件查询
+│   ├── battery.py          # 电池信息与时间估算
 │   ├── space_scan.py       # 目录树扫描与大文件排序
 │   ├── windows_tools.py    # 蓝牙、启动项、文件占用与音频
 │   ├── records.py          # SQLite 历史与 CSV 导出
@@ -227,6 +248,9 @@ nebula-monitor/
 │   ├── disk_cleaner.py     # 白名单扫描与清理
 │   ├── optimizer.py        # DNS / 电源计划 / 自启 / 一键优化
 │   ├── image_convert.py    # 图片批量转换
+│   ├── ocr.py              # Windows 本机文字识别
+│   ├── updates.py          # GitHub 版本检查、下载与校验
+│   ├── translation.py      # 翻译请求、分段与响应处理
 │   └── processes.py        # 进程枚举与排序
 ├── ui/
 │   ├── main_window.py      # Fluent 窗口、侧边导航、标题栏状态区、托盘、告警
@@ -235,6 +259,12 @@ nebula-monitor/
 │   ├── process_page.py
 │   ├── network_page.py
 │   ├── device_page.py
+│   ├── bluetooth_monitor.py
+│   ├── battery_page.py
+│   ├── hardware_page.py
+│   ├── screen_capture.py
+│   ├── capture_key.py
+│   ├── floating_layout.py
 │   ├── storage_page.py
 │   ├── history_page.py
 │   ├── startup_page.py
@@ -252,15 +282,7 @@ nebula-monitor/
 └── assets/app.ico          # 原创图标
 ```
 
----
-
-## 安全说明
-
-- 只清理可再生的临时 / 缓存文件，不碰个人目录、系统关键目录与程序文件
-- 遵循「先扫描 → 勾选 → 确认」流程，占用中或无权限的文件自动跳过，不强删
-- 回收站、`Windows.old`、系统还原点默认不清理
-- 一键优化只做内存释放、临时文件清理、DNS 刷新、电源计划切换；不改注册表策略、不禁用服务、不结束关键进程
-- 性能与清理记录存放在本机。手动运行网络测速会传输测试数据，DNS 优选会查询公共解析服务，检查更新会连接 GitHub。
+</details>
 
 ## 已知限制
 

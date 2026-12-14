@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import time
+from threading import Event
 
 from PySide6.QtCore import Qt, QSize, QTimer
 from PySide6.QtGui import QColor
@@ -309,6 +310,7 @@ class CleanPage(BasePage):
         self._scanned = False
         self._targets_scanned = False
         self._scanning = False
+        self._stop_scan = Event()
         self._cleaning = False
         self._disk_rows: list[_DiskRow] = []
         self._is_admin = memory_cleaner.is_admin()
@@ -340,7 +342,7 @@ class CleanPage(BasePage):
         self.vbox.addLayout(self.cols)
         self._wide = True
 
-        self._refresh_areas()
+        self._area_flags = None
 
     # ------------------------------------------------------------ 自适应
     def _relayout(self, force: bool = False) -> None:
@@ -365,10 +367,6 @@ class CleanPage(BasePage):
     def resizeEvent(self, e) -> None:  # noqa: N802
         super().resizeEvent(e)
         self._relayout()
-
-    def showEvent(self, e) -> None:  # noqa: N802
-        super().showEvent(e)
-        self._relayout(force=True)
 
     # ------------------------------------------------------------ 构建
     def _build_memory_card(self) -> Card:
@@ -578,15 +576,24 @@ class CleanPage(BasePage):
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
+        self._relayout(force=True)
+        self.cfg = get_settings()
+        flags = tuple(getattr(self.cfg, attr, False) for attr, *_ in _AREAS)
+        if self._area_flags != flags:
+            self._area_flags = flags
+            self._refresh_areas()
         if not self._scanned:
-            self._scanned = True
-            # 首次进入清理页才扫描，避免拖慢程序启动
-            QTimer.singleShot(60, self.scan)
+            # 用户快速略过时无需启动大量文件扫描。
+            QTimer.singleShot(250, self._scan_if_visible)
         if not self._disk_rows:
             try:
                 self._update_disks(sys_stats.collect_disks())
             except Exception:  # noqa: BLE001
                 pass
+
+    def _scan_if_visible(self) -> None:
+        if self.isVisible() and not self._scanned:
+            self.scan()
 
     # ------------------------------------------------------------ 内存
     def _update_memory(self, mem) -> None:
@@ -686,22 +693,28 @@ class CleanPage(BasePage):
         else:
             self.loading_bar.stop()
 
+    def shutdown(self) -> None:
+        self._stop_scan.set()
+
     def scan(self) -> None:
-        if self._scanning or self._cleaning:
+        if self._scanning or self._cleaning or self._stop_scan.is_set():
             return
+        self._scanned = True
         self._scanning = True
         self._remember_checks()
         self.scan_btn.setEnabled(False)
         self.scan_btn.setText("扫描中…")
         self._set_loading(True)
         self._update_buttons()
-        w = TaskWorker(disk_cleaner.scan, with_progress=True)
+        w = TaskWorker(disk_cleaner.scan, with_progress=True, cancel=self._stop_scan)
         w.progress.connect(lambda label: self.loading_text.setText(f"正在扫描：{label}…"))
         w.done.connect(self._apply_scan)
         w.failed.connect(self._scan_failed)
         self._start(w)
 
     def _scan_failed(self, msg: str) -> None:
+        if self._stop_scan.is_set():
+            return
         self._scanning = False
         self.scan_btn.setEnabled(True)
         self.scan_btn.setText("重新扫描")

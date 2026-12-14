@@ -148,7 +148,8 @@ class Card(SimpleCardWidget):
             self.head.addWidget(iw)
         self.title_label = StrongBodyLabel(title)
         self.head.addWidget(self.title_label)
-        self.hint_label = CaptionLabel(hint)
+        # head 还没装到卡片上，提前显示无父控件的标签会创建独立窗口。
+        self.hint_label = CaptionLabel(hint, self)
         self.hint_label.setTextColor(QColor("#8F9BAD"), QColor("#7D8797"))
         self.head.addWidget(self.hint_label)
         self.hint_label.setVisible(bool(hint))

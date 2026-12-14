@@ -452,8 +452,13 @@ class SettingsPage(BasePage):
         self.history_card.changed.connect(lambda v: self._set("history_points", v))
         g.addSettingCard(self.history_card)
 
-        self._switch(g, "pause_when_hidden", FIF.PAUSE, "窗口隐藏时暂停采集",
-                     "最小化到托盘后停止刷新，进一步省电")
+        self._switch(g, "pause_when_hidden", FIF.PAUSE, "窗口隐藏时暂停页面刷新",
+                     "托盘、资源告警与历史记录仍会在后台更新")
+        customize = PushButton(FIF.EDIT, "自定义", g)
+        customize.clicked.connect(lambda: self.window().edit_floating_layout())
+        g.addSettingCard(ButtonCard(FIF.LAYOUT, "性能浮窗", "选择显示指标、排列顺序和布局", customize, g))
+        self._switch(g, "capture_hotkey", FIF.CLIPPING_TOOL, "全局截图翻译快捷键",
+                     "允许在其他应用中按 Ctrl+Alt+Q 框选翻译，确认选区后会向 MyMemory 发送识别文字")
 
     def _update_history_hint(self) -> None:
         s = get_settings()
@@ -482,6 +487,12 @@ class SettingsPage(BasePage):
             card.changed.connect(lambda v,f=field:self._set(f,v))
             g.addSettingCard(card)
             self.alert_cards[field] = card
+        self._switch(g, "bluetooth_alerts", FIF.BLUETOOTH, "蓝牙设备低电量提醒",
+                     "每 5 分钟检查已连接设备，电量降至阈值时通知")
+        self.bt_threshold = SliderCard(FIF.LEAF, "设备电量阈值", "", 5, 50,
+                                       lambda v: f"{v}%", step=5, parent=g)
+        self.bt_threshold.changed.connect(lambda v: self._set("bluetooth_threshold", v))
+        g.addSettingCard(self.bt_threshold)
 
     # ------------------------------------------------------------ 启动与托盘
     def _build_startup(self) -> None:
@@ -574,6 +585,7 @@ class SettingsPage(BasePage):
             for field, card in self.alert_cards.items():
                 card.setValue(getattr(s, field))
             self.auto_threshold_card.setValue(s.auto_clean_threshold)
+            self.bt_threshold.setValue(s.bluetooth_threshold)
             for field, card in self.switch_cards.items():
                 card.setChecked(getattr(s, field))
             self.autostart_card.setChecked(optimizer.autostart_enabled())
@@ -588,6 +600,7 @@ class SettingsPage(BasePage):
         for card in self.alert_cards.values():
             card.setEnabled(s.alert_enabled)
         self.auto_threshold_card.setEnabled(s.auto_clean_memory)
+        self.bt_threshold.setEnabled(s.bluetooth_alerts)
         self.switch_cards["auto_clean_notify"].setEnabled(s.auto_clean_memory)
         for f in TRAY_DEPENDENT:
             self.switch_cards[f].setEnabled(s.tray_show)

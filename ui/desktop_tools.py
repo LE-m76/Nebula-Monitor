@@ -13,6 +13,7 @@ from qfluentwidgets import (
 )
 
 from core.sys_stats import fmt_rate, fmt_bytes
+from core.config import FLOAT_METRICS, valid_metrics
 from ui import theme
 from ui.widgets.components import num_font, ui_font
 
@@ -65,6 +66,7 @@ class FloatingMonitor(QWidget):
     """
 
     navigate = Signal(str)
+    customize = Signal()
     closed = Signal()
     clickThroughChanged = Signal(bool)
 
@@ -79,6 +81,7 @@ class FloatingMonitor(QWidget):
         self.setFocusPolicy(Qt.NoFocus)
 
         cfg = _cfg()
+        self._metric_order = valid_metrics(getattr(cfg, "floating_metrics", None))
         self._layout = _SESSION.get("layout", getattr(cfg, "floating_layout", "compact"))
         if self._layout not in ("compact", "detail"):
             self._layout = "compact"
@@ -100,6 +103,10 @@ class FloatingMonitor(QWidget):
         self._gpu = deque(maxlen=_HISTORY)
         self._down = deque(maxlen=_HISTORY)
         self._up = deque(maxlen=_HISTORY)
+        self._read = deque(maxlen=_HISTORY)
+        self._write = deque(maxlen=_HISTORY)
+        self._history = {"cpu": self._cpu, "mem": self._mem, "gpu": self._gpu,
+                         "down": self._down, "up": self._up, "read": self._read, "write": self._write}
         self._has_data = False
         self._gpu_on = False
         self._tip = ""
@@ -139,8 +146,15 @@ class FloatingMonitor(QWidget):
     def set_layout(self, name: str) -> None:
         if name not in ("compact", "detail") or name == self._layout:
             return
-        self._layout = name
         self._remember("layout", name, "floating_layout")
+        self.apply_layout(name, self._metric_order)
+
+    def apply_layout(self, layout, metrics):
+        metrics = valid_metrics(metrics)
+        if self._layout == layout and metrics == self._metric_order:
+            return
+        self._metric_order = metrics
+        self._layout = _SESSION["layout"] = layout
         self._relayout(anchor=True)
         self._key = None
         self.update()
@@ -186,8 +200,12 @@ class FloatingMonitor(QWidget):
         self._mem.append(mem_p)
         self._down.append(down)
         self._up.append(up)
+        self._read.append(float(getattr(io, "disk_read_bps", 0) or 0))
+        self._write.append(float(getattr(io, "disk_write_bps", 0) or 0))
         if gpu_on:
             self._gpu.append(gpu_p)
+        else:
+            self._gpu.clear()
         self._has_data = True
 
         # 悬停详情
@@ -214,8 +232,8 @@ class FloatingMonitor(QWidget):
             return
         # 紧凑模式只有数字和占用条：取值没有可见变化就不重绘
         if self._layout == "compact":
-            key = (round(cpu_p), round(mem_p), round(gpu_p) if gpu_on else None,
-                   _split_rate(down), _split_rate(up))
+            key = tuple(round(self._value(k)) if kind == "pct" else _split_rate(self._value(k))
+                        for kind, _, k, *_ in self._items)
             if key == self._key:
                 return
             self._key = key
@@ -250,10 +268,9 @@ class FloatingMonitor(QWidget):
             self.ensure_on_screen()
 
     def _metrics(self):
-        m = [("CPU", "cpu"), ("内存", "mem")]
-        if self._gpu_on:
-            m.append(("GPU", "gpu"))
-        return m
+        labels = {**FLOAT_METRICS, "net": "网络", "disk": "磁盘"}
+        return [(labels[k], k) for k in self._metric_order
+                if k != "gpu" or self._gpu_on or len(self._metric_order) == 1]
 
     def _layout_compact(self):
         fl = QFontMetricsF(self._f_label)
@@ -267,25 +284,29 @@ class FloatingMonitor(QWidget):
         x = pad
         items = []
         for label, key in self._metrics():
+            if key in ("net", "disk"):
+                rates = (("↓", "down"), ("↑", "up")) if key == "net" else (("读", "read"), ("写", "write"))
+                for symbol, rate in rates:
+                    aw = 8.0 if key == "net" else fl.horizontalAdvance(symbol)
+                    wid = aw + 3 + rate_w + 2 + unit_w
+                    items.append(("rate", symbol, rate, x, wid, aw))
+                    x += wid + gap - 4
+                x += 4
+                continue
             lw = fl.horizontalAdvance(label)
             wid = lw + 4 + val_w + 1 + pct_w
             items.append(("pct", label, key, x, wid, lw))
             x += wid + gap
-        for arrow, key in (("↓", "down"), ("↑", "up")):
-            aw = 8.0
-            wid = aw + 3 + rate_w + 2 + unit_w
-            items.append(("rate", arrow, key, x, wid, aw))
-            x += wid + gap - 4
-        x -= gap - 4
+        x -= gap
         self._items = items
         self._c_val_w, self._c_rate_w = val_w, rate_w
         return int(round(x + pad)), 34
 
     def _layout_detail(self):
-        n = len(self._metrics()) + 1
+        n = len(self._metrics())
         self._row_h, self._row_gap, self._pad = 38, 6, 12
         h = self._pad * 2 + n * self._row_h + (n - 1) * self._row_gap - 2
-        return 212, h
+        return 230, h
 
     # ------------------------------------------------------------ 绘制
     def _panel(self) -> QRectF:
@@ -347,8 +368,7 @@ class FloatingMonitor(QWidget):
             p.drawEllipse(QPointF(panel.right() - 5, panel.top() + 5), 1.6, 1.6)
 
     def _value(self, key: str) -> float:
-        d = {"cpu": self._cpu, "mem": self._mem, "gpu": self._gpu,
-             "down": self._down, "up": self._up}[key]
+        d = self._history[key]
         return d[-1] if d else 0.0
 
     @staticmethod
@@ -382,14 +402,14 @@ class FloatingMonitor(QWidget):
         sep = QColor(theme.BORDER_STRONG)
         for idx, (kind, label, key, x, wid, lw) in enumerate(self._items):
             x += panel.left()
-            if idx and self._items[idx - 1][0] == "pct":
+            if idx and key not in ("up", "write"):
                 sx = round(x - 6) + .5
                 p.setPen(QPen(sep, 1))
                 p.drawLine(QPointF(sx, panel.top() + 9), QPointF(sx, panel.bottom() - 9))
             if kind == "pct":
                 v = self._value(key)
                 self._text(p, self._f_label, sub, x, base, label)
-                s = f"{v:.0f}" if self._has_data else "--"
+                s = f"{v:.0f}" if self._history[key] else "--"
                 vx = x + lw + 4 + self._c_val_w - fv.horizontalAdvance(s)
                 self._text(p, self._f_val_c, self._value_color(v), vx, base, s)
                 self._text(p, self._f_unit, faint, x + lw + 4 + self._c_val_w + 1, base, "%")
@@ -403,15 +423,21 @@ class FloatingMonitor(QWidget):
                     p.drawRoundedRect(QRectF(x, bar_y, max(2.5, wid * min(v, 100) / 100), 2.5),
                                       1.25, 1.25)
             else:
-                col = QColor(theme.CHART_NET_DOWN if key == "down" else theme.CHART_NET_UP)
-                self._arrow(p, x + 4, base, key == "up", col)
+                if key in ("read", "write"):
+                    col = QColor(theme.CHART_DISK if key == "read" else theme.CHART_MEM)
+                    self._text(p, self._f_label, col, x, base, label)
+                    pair = (self._read, self._write)
+                else:
+                    col = QColor(theme.CHART_NET_DOWN if key == "down" else theme.CHART_NET_UP)
+                    self._arrow(p, x + 4, base, key == "up", col)
+                    pair = (self._down, self._up)
                 val, unit = _split_rate(self._value(key)) if self._has_data else ("--", "B/s")
                 vx = x + lw + 3 + self._c_rate_w - fv.horizontalAdvance(val)
                 self._text(p, self._f_val_c, QColor(theme.TEXT), vx, base, val)
                 self._text(p, self._f_unit, faint, x + lw + 3 + self._c_rate_w + 2, base, unit)
                 # 网速没有上限，用一条以近 60 次峰值为满格的细条
-                hist = self._down if key == "down" else self._up
-                peak = max(max(self._down, default=0), max(self._up, default=0), 64 * 1024)
+                hist = self._history[key]
+                peak = max(max(pair[0], default=0), max(pair[1], default=0), 64 * 1024)
                 frac = min(1.0, (hist[-1] if hist else 0) / peak)
                 r = QRectF(x, bar_y, wid, 2.5)
                 p.setPen(Qt.NoPen)
@@ -463,36 +489,41 @@ class FloatingMonitor(QWidget):
         sub, faint, grid = QColor(theme.TEXT_SUB), QColor(theme.TEXT_FAINT), QColor(theme.GRID)
         y = panel.top() + pad - 1
         colors = {"cpu": theme.CHART_CPU, "mem": theme.CHART_MEM, "gpu": theme.CHART_GPU}
-        for label, key in self._metrics() + [("网络", "net")]:
+        for label, key in self._metrics():
             base = y + 12
             spark = QRectF(left, y + 18, right - left, rh - 20)
             # 基线
             p.setPen(QPen(grid, 1))
             p.drawLine(QPointF(left, spark.bottom() + .5), QPointF(right, spark.bottom() + .5))
-            if key != "net":
+            if key not in ("net", "disk"):
                 v = self._value(key)
-                dot = _load_color(v) if self._has_data else faint
+                dot = _load_color(v) if self._history[key] else faint
                 p.setPen(Qt.NoPen)
                 p.setBrush(dot)
                 p.drawEllipse(QPointF(left + 3, base - 4), 3, 3)
                 self._text(p, self._f_label, sub, left + 10, base, label)
-                s = f"{v:.0f}" if self._has_data else "--"
+                s = f"{v:.0f}" if self._history[key] else "--"
                 ux = right - fu.horizontalAdvance("%")
                 self._text(p, self._f_unit, faint, ux, base, "%")
                 self._text(p, self._f_val_d, self._value_color(v),
                            ux - 1 - fv.horizontalAdvance(s), base, s)
-                hist = {"cpu": self._cpu, "mem": self._mem, "gpu": self._gpu}[key]
+                hist = self._history[key]
                 self._spark(p, spark, hist, 100.0, QColor(colors[key]), True)
             else:
                 self._text(p, self._f_label, sub, left + 10, base, label)
-                c_down, c_up = QColor(theme.CHART_NET_DOWN), QColor(theme.CHART_NET_UP)
+                if key == "disk":
+                    first, second = "read", "write"
+                    c_down, c_up = QColor(theme.CHART_DISK), QColor(theme.CHART_MEM)
+                else:
+                    first, second = "down", "up"
+                    c_down, c_up = QColor(theme.CHART_NET_DOWN), QColor(theme.CHART_NET_UP)
                 p.setPen(Qt.NoPen)
                 p.setBrush(c_down)
                 p.drawEllipse(QPointF(left + 3, base - 4), 3, 3)
                 unit_w = max(fu.horizontalAdvance(u) for u in ("KB/s", "MB/s", "GB/s"))
                 rate_w = self._rate_width(self._f_net_d)
                 x = right
-                for k, col in (("up", c_up), ("down", c_down)):
+                for k, col in ((second, c_up), (first, c_down)):
                     val, unit = _split_rate(self._value(k)) if self._has_data else ("--", "B/s")
                     x -= unit_w
                     self._text(p, self._f_unit, faint, x, base, unit)
@@ -500,11 +531,15 @@ class FloatingMonitor(QWidget):
                     self._text(p, self._f_net_d, QColor(theme.TEXT),
                                x - fn.horizontalAdvance(val), base, val)
                     x -= rate_w + 2
-                    self._arrow(p, x - 4, base, k == "up", col)
-                    x -= 8 + 8
-                vmax = max(max(self._down, default=0), max(self._up, default=0), 64 * 1024) * 1.15
-                self._spark(p, spark, self._down, vmax, c_down, True)
-                self._spark(p, spark, self._up, vmax, c_up, False)
+                    if key == "disk":
+                        self._text(p, self._f_label, col, x - 12, base, "读" if k == "read" else "写")
+                    else:
+                        self._arrow(p, x - 4, base, k == "up", col)
+                    x -= 19
+                a, b = self._history[first], self._history[second]
+                vmax = max(max(a, default=0), max(b, default=0), 64 * 1024) * 1.15
+                self._spark(p, spark, a, vmax, c_down, True)
+                self._spark(p, spark, b, vmax, c_up, False)
             y += rh + gap
 
     # ------------------------------------------------------------ 屏幕与位置
@@ -649,6 +684,8 @@ class FloatingMonitor(QWidget):
             a.triggered.connect(lambda _=False, k=key: self.set_layout(k))
             lay.addAction(a)
         menu.addMenu(lay)
+        menu.addAction(Action(FIF.EDIT, "自定义指标与顺序…",
+                              triggered=lambda: QTimer.singleShot(0, self.customize.emit)))
 
         op = CheckableMenu("不透明度", self, MenuIndicatorType.RADIO)
         op.setIcon(FIF.BRIGHTNESS)

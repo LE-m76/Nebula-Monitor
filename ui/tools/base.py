@@ -32,6 +32,9 @@ from ui.widgets.components import (
 
 # 每个工具的徽章颜色（主题令牌，绘制时解析，深色下自动提亮）
 TOOL_COLORS = {
+    "translate": "CHART_GPU",
+    "ocr": "CHART_CPU",
+    "clipboard": "CHART_MEM",
     "convert": "CHART_CPU",
     "image": "CHART_MEM",
     "hash": "GREEN",
@@ -303,7 +306,7 @@ class ToolView(QWidget):
         pass
 
     def run(self, fn, done, button=None, busy_text: str = "", *, progress=None,
-            on_error=None, args=()):
+            on_error=None, args=(), on_finished=None):
         """后台执行 ``fn``；按钮进入忙碌态（禁用 + 文案），结束后恢复。"""
         restore = None
         if button is not None:
@@ -327,6 +330,8 @@ class ToolView(QWidget):
                 self._tasks.remove(worker)
             worker.deleteLater()
         worker.finished.connect(finished)
+        if on_finished is not None:
+            worker.finished.connect(on_finished)
         worker.start()
         return worker
 
@@ -701,7 +706,7 @@ class StatePanel(QWidget):
         self.icon = IconWidget(FIF.INFO, self)
         self.icon.setFixedSize(32, 32)
         lay.addWidget(self.icon, 0, Qt.AlignHCenter)
-        self.ring = IndeterminateProgressRing(self)
+        self.ring = IndeterminateProgressRing(self, start=False)
         self.ring.setFixedSize(36, 36)
         self.ring.setStrokeWidth(3)
         self.ring.hide()
@@ -724,6 +729,10 @@ class StatePanel(QWidget):
     def show_state(self, icon, title: str, text: str = "", action_text: str = "",
                    action=None, loading: bool = False) -> None:
         self.ring.setVisible(loading)
+        if loading and self.isVisible():
+            self.ring.start()
+        else:
+            self.ring.stop()
         self.icon.setVisible(not loading and icon is not None)
         if icon is not None:
             self.icon.setIcon(icon)
@@ -733,6 +742,15 @@ class StatePanel(QWidget):
         self._action = action
         self.button.setText(action_text)
         self.button.setVisible(bool(action_text))
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self.ring.isHidden():
+            self.ring.start()
+
+    def hideEvent(self, event):
+        self.ring.stop()
+        super().hideEvent(event)
 
 
 # ================================================================ 复制行

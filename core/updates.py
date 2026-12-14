@@ -15,7 +15,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
-VERSION = "2.3.3"
+VERSION = "2.5.0"
 REPO = "LE-m76/Nebula-Monitor"
 RELEASE_ROOT = "https://github.com/LE-m76/Nebula-Monitor/releases/"
 MAX_ASSET_BYTES = 256 * 1024**2
@@ -37,8 +37,10 @@ def _cache_file() -> Path:
 def _read_cache():
     try:
         data = json.loads(_cache_file().read_text("utf-8"))
-        if time.time() - float(data.get("at", 0)) < CACHE_SECONDS and data.get("tag"):
+        if (isinstance(data, dict) and data.get("version") == VERSION and data.get("tag")
+                and 0 <= time.time() - float(data.get("at", 0)) < CACHE_SECONDS):
             data.pop("at", None)
+            data.pop("version", None)
             data.setdefault("note", "")
             return data
     except (OSError, ValueError, TypeError):
@@ -50,7 +52,8 @@ def _write_cache(info):
     try:
         path = _cache_file()
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({**info, "at": time.time()}, ensure_ascii=False), "utf-8")
+        path.write_text(json.dumps({**info, "at": time.time(), "version": VERSION},
+                                   ensure_ascii=False), "utf-8")
     except OSError:
         pass
 

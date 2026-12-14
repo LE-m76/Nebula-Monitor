@@ -29,6 +29,33 @@ class Features(unittest.TestCase):
         p.write_bytes(b'abc')
         self.assertEqual(file_tools.hash_file(p),'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad')
 
+    def test_scan_whitelist_size_and_cancel(self):
+        from concurrent.futures import CancelledError
+        from threading import Event
+        from core import disk_cleaner
+
+        (self.root / "nested").mkdir()
+        (self.root / "nested" / "example.db").write_bytes(b"abc")
+        (self.root / "other.bin").write_bytes(b"12345")
+        (self.root / "test.db").write_bytes(b"xy")
+        self.assertEqual(disk_cleaner._dir_size(str(self.root)), (10, 3))
+        target = disk_cleaner.CleanTarget("test", "test", "cache", [str(self.root)], "", globs=("*.db",))
+        with patch.object(disk_cleaner, "build_targets", return_value=[target]):
+            result = disk_cleaner.scan()[0]
+            self.assertEqual((result.size_bytes, result.file_count), (5, 2))
+            cancel = Event()
+            cancel.set()
+            with self.assertRaises(CancelledError):
+                disk_cleaner.scan(cancel=cancel)
+
+    def test_update_cache_is_per_installed_version(self):
+        from core import updates
+        with patch.object(updates, "_cache_file", return_value=self.root / "cached.json"):
+            updates._write_cache(dict(tag="v2.4.1", new=True))
+            self.assertTrue(updates._read_cache()["new"])
+            with patch.object(updates, "VERSION", "2.4.1"):
+                self.assertIsNone(updates._read_cache())
+
     def test_rename_rejects_collision(self):
         a,b = self.root/'a.txt',self.root/'b.txt'
         a.write_text('a'); b.write_text('b')

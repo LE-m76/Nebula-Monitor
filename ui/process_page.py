@@ -2,10 +2,8 @@
 
 性能要点
 --------
-- 进程枚举与 exe 路径读取都在后台线程完成（Windows 上逐个 OpenProcess，主线程做会卡）；
-  exe 路径按 (pid, 名称) 缓存，图标按路径缓存，只有新进程才会产生额外开销。
-- 表格单元格复用：刷新时原地更新 QTableWidgetItem，不重建；占用条由委托绘制，
-  不为每行创建控件。
+- 进程枚举与 exe 路径读取都在后台线程的同一次快照完成。
+- 表格直接读取进程快照，只为可见行取图标、绘制占用条。
 - 自动刷新（2.5 s）只在页面可见时运行；刷新前后保持选中行与滚动位置。
 """
 from __future__ import annotations
@@ -15,24 +13,31 @@ import subprocess
 import time
 
 import psutil
-from PySide6.QtCore import Qt, QTimer, QRectF, QSize, QFileInfo, QPoint
-from PySide6.QtGui import QPainter, QColor, QIcon, QPalette, QFontMetricsF
+from PySide6.QtCore import (
+    Qt, QTimer, QRectF, QSize, QFileInfo, QPoint, QAbstractTableModel, QModelIndex,
+)
+from PySide6.QtGui import (
+    QPainter, QColor, QIcon, QPalette, QFontMetricsF, QKeySequence, QShortcut,
+)
 from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QTableWidgetItem,
+    QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
     QHeaderView, QAbstractItemView, QFileIconProvider, QApplication,
     QStyleOptionViewItem,
 )
 from qfluentwidgets import (
-    SimpleCardWidget, CaptionLabel, BodyLabel, IconWidget,
-    SearchLineEdit, SegmentedWidget, PushButton, TableWidget, RoundMenu, Action,
+    SimpleCardWidget, CaptionLabel, IconWidget,
+    SearchLineEdit, SegmentedWidget, PushButton, TableView, RoundMenu, Action,
     MessageBox, IndeterminateProgressRing, FluentIcon as FIF,
 )
 from qfluentwidgets.components.widgets.table_view import TableItemDelegate
 
 from core import processes
+from core.process_traffic import Snapshot, Traffic, TrafficSession
 from core.sys_stats import fmt_bytes
 from ui.common import BasePage, TaskWorker, notify
-from ui.widgets import ValueLabel, ElidedCaptionLabel, resolve_color, num_font, ui_font
+from ui.widgets import (
+    ValueLabel, ElidedBodyLabel, ElidedCaptionLabel, resolve_color, num_font, ui_font,
+)
 
 _PROTECTED = {
     "system", "system idle process", "registry", "memory compression",
@@ -45,36 +50,120 @@ _FAINT = (QColor("#8F9BAD"), QColor("#7D8797"))
 COL_NAME, COL_PID, COL_CPU, COL_MEM = range(4)
 ROLE_PID = Qt.UserRole + 1
 ROLE_VALUE = Qt.UserRole + 2      # 占用条比例（0–100）
-ROLE_TEXT = Qt.UserRole + 3       # 占用条右侧文字
+# 每帧 Qt 会反复请求同一单元格的多个数据角色，先过滤无关请求。
+_DISPLAY, _PATH, _TIP = Qt.DisplayRole, Qt.UserRole, Qt.ToolTipRole
+_ALIGN, _FONT = Qt.TextAlignmentRole, Qt.FontRole
+_ROLES = frozenset((_DISPLAY, _PATH, _TIP, _ALIGN, _FONT, ROLE_PID, ROLE_VALUE))
+_IDLE = Traffic()
 
 
 # ---------------------------------------------------------------- 后台采集
-def _collect(exe_cache: dict) -> dict:
-    """后台线程：取全部进程 + exe 路径。exe_cache: {(pid, name): path}。"""
-    rows = processes.list_processes(sort_by="memory", limit=100000)
-    alive = set()
-    paths: dict[int, str] = {}
-    for r in rows:
-        key = (r.pid, r.name)
-        alive.add(key)
-        path = exe_cache.get(key)
-        if path is None:
-            path = ""
-            if r.pid > 4:
-                try:
-                    path = psutil.Process(r.pid).exe() or ""
-                except (psutil.Error, OSError):
-                    path = ""
-            exe_cache[key] = path
-        paths[r.pid] = path
-    for key in list(exe_cache):
-        if key not in alive:
-            del exe_cache[key]
+def _collect(session=None) -> dict:
+    rows = processes.list_processes(sort_by="memory", limit=None, include_path=True,
+                                    include_start=session is not None)
     try:
         mem_total = psutil.virtual_memory().total
     except Exception:  # noqa: BLE001
         mem_total = 0
-    return {"rows": rows, "paths": paths, "mem_total": mem_total, "t": time.time()}
+    return {"rows": rows, "mem_total": mem_total, "session": session,
+            "traffic": session.sample(rows) if session is not None else None}
+
+
+class _ProcessModel(QAbstractTableModel):
+    """每次替换不可变的列表快照，Qt 在绘制时只请求可见单元格。"""
+
+    HEADERS = ("进程", "PID", "CPU", "内存　")
+    NETWORK_HEADERS = ("进程", "PID", "下载", "上传", "累计流量　")
+    CONNECTION_HEADERS = ("进程", "PID", "已建立的 TCP 连接　")
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.rows: list[processes.ProcessRow] = []
+        self.snapshot: Snapshot | None = None
+        self.headers = self.HEADERS
+        self._mem_total = 0
+        self._pid_font = num_font(13)
+
+    def replace(self, rows, mem_total: int, snapshot: Snapshot | None = None) -> bool:
+        if self.rows == rows and self._mem_total == mem_total and self.snapshot == snapshot:
+            return False
+        self.beginResetModel()
+        self.rows = rows
+        self._mem_total = mem_total
+        self.snapshot = snapshot
+        self.headers = self.HEADERS
+        if snapshot:
+            self.headers = (self.NETWORK_HEADERS if snapshot.connections is None
+                            else self.CONNECTION_HEADERS)
+        self.endResetModel()
+        return True
+
+    def rowCount(self, parent=QModelIndex()) -> int:
+        return 0 if parent.isValid() else len(self.rows)
+
+    def columnCount(self, parent=QModelIndex()) -> int:
+        return 0 if parent.isValid() else len(self.headers)
+
+    def headerData(self, section, orientation, role=Qt.DisplayRole):
+        if orientation == Qt.Horizontal and 0 <= section < len(self.headers):
+            if role == Qt.DisplayRole:
+                return self.headers[section]
+            if role == Qt.TextAlignmentRole:
+                return (Qt.AlignLeft if section == COL_NAME else Qt.AlignRight) | Qt.AlignVCenter
+        return None
+
+    def data(self, index, role=_DISPLAY):
+        if role not in _ROLES or not index.isValid() or index.row() >= len(self.rows):
+            return None
+        row = self.rows[index.row()]
+        col = index.column()
+        if self.snapshot is not None and col >= 2:
+            return self._traffic_data(row.pid, col, role)
+        if role == _DISPLAY:
+            if col == COL_NAME:
+                return row.name
+            if col == COL_PID:
+                return str(row.pid)
+            if col == COL_CPU:
+                return f"{row.cpu_percent:.1f}%"
+            return row.memory_str or fmt_bytes(row.memory_bytes)
+        if role == ROLE_PID:
+            return row.pid
+        if col == COL_NAME:
+            if role == _PATH:
+                return row.path
+            if role == _TIP:
+                return row.path or row.name
+        elif col == COL_PID:
+            if role == _ALIGN:
+                return Qt.AlignRight | Qt.AlignVCenter
+            if role == _FONT:
+                return self._pid_font
+        elif role == ROLE_VALUE:
+            if col == COL_CPU:
+                return row.cpu_percent
+            return row.memory_bytes / self._mem_total * 100 if self._mem_total else 0.0
+        return None
+
+    def _traffic_data(self, pid, col, role):
+        if role == _ALIGN:
+            return Qt.AlignRight | Qt.AlignVCenter
+        if role == _FONT:
+            return self._pid_font
+        snap = self.snapshot
+        if not pid or snap.warming or snap.unavailable:
+            return "—" if role == _DISPLAY else None
+        if snap.connections is not None:
+            return str(snap.connections.get(pid, 0)) if role == _DISPLAY else None
+        item = snap.rates.get(pid, _IDLE)
+        if role == _TIP:
+            return f"累计下载 {fmt_bytes(item.received)}，上传 {fmt_bytes(item.sent)}"
+        if role == _DISPLAY:
+            if col == 4:
+                return fmt_bytes(item.total)
+            speed = item.download if col == 2 else item.upload
+            return f"{fmt_bytes(round(speed))}/s"
+        return None
 
 
 # ---------------------------------------------------------------- 委托
@@ -83,28 +172,29 @@ class _ProcDelegate(TableItemDelegate):
 
     BAR_W = 64
 
-    def __init__(self, parent):
+    def __init__(self, parent, icon_for):
         super().__init__(parent)
+        self._icon_for = icon_for
         self._font = num_font(13)
         self._name_font = ui_font(13)
         self._path_font = ui_font(12)
 
     def initStyleOption(self, option, index) -> None:  # noqa: N802
-        super().initStyleOption(option, index)
-        if index.column() == COL_PID:
-            c = resolve_color("TEXT_SUB")
+        if index.column() == COL_PID or (index.column() != COL_NAME and index.model().snapshot):
+            super().initStyleOption(option, index)
+            c = resolve_color("TEXT_SUB" if index.column() == COL_PID else "TEXT")
             option.palette.setColor(QPalette.Text, c)
             option.palette.setColor(QPalette.HighlightedText, c)
-        elif index.column() == COL_NAME:
-            # 名称列由 _paint_name 自绘（图标 + 名称 + 淡色路径）
+        else:
+            # 名称及占用列由委托自绘；模型仍提供完整文本给无障碍工具。
             option.text = ""
             option.icon = QIcon()
             option.features &= ~QStyleOptionViewItem.HasDecoration
 
     def _paint_name(self, painter: QPainter, option, index) -> None:
-        name = index.data(Qt.DisplayRole) or ""
-        path = index.data(Qt.UserRole) or ""
-        icon = index.data(Qt.DecorationRole)
+        name = index.data(_DISPLAY) or ""
+        path = index.data(_PATH) or ""
+        icon = self._icon_for(path)
         r = QRectF(option.rect)
         painter.save()
         x = r.left() + 16
@@ -135,10 +225,10 @@ class _ProcDelegate(TableItemDelegate):
         if col == COL_NAME:
             self._paint_name(painter, option, index)
             return
-        if col not in (COL_CPU, COL_MEM):
+        if col not in (COL_CPU, COL_MEM) or index.model().snapshot is not None:
             return
         value = index.data(ROLE_VALUE)
-        text = index.data(ROLE_TEXT) or ""
+        text = index.data(_DISPLAY) or ""
         if value is None:
             return
         value = max(0.0, min(100.0, float(value)))
@@ -175,11 +265,11 @@ class _SummaryCard(SimpleCardWidget):
         lay = QHBoxLayout(self)
         lay.setContentsMargins(18, 14, 18, 14)
         lay.setSpacing(14)
-        badge = _IconBadge(icon)
+        badge = self.badge = _IconBadge(icon)
         lay.addWidget(badge, 0, Qt.AlignVCenter)
         col = QVBoxLayout()
         col.setSpacing(1)
-        t = CaptionLabel(title)
+        t = self.title = CaptionLabel(title)
         t.setTextColor(*_SUB)
         col.addWidget(t)
         self.value = ValueLabel("—", unit, size=24)
@@ -188,6 +278,12 @@ class _SummaryCard(SimpleCardWidget):
         self.sub.setTextColor(*_FAINT)
         col.addWidget(self.sub)
         lay.addLayout(col, 1)
+
+    def set_heading(self, title, icon, unit):
+        self.title.setText(title)
+        self.badge.icon.setIcon(icon)
+        self.value.set_value("—", unit)
+        self.sub.setText("")
 
 
 class _IconBadge(QWidget):
@@ -198,7 +294,7 @@ class _IconBadge(QWidget):
         self.setFixedSize(40, 40)
         lay = QHBoxLayout(self)
         lay.setContentsMargins(11, 11, 11, 11)
-        iw = IconWidget(icon)
+        iw = self.icon = IconWidget(icon)
         iw.setFixedSize(18, 18)
         lay.addWidget(iw)
 
@@ -221,16 +317,17 @@ class _Overlay(QWidget):
         lay.setContentsMargins(0, 60, 0, 0)
         lay.setSpacing(10)
         lay.addStretch(1)
-        self.ring = IndeterminateProgressRing()
+        self.ring = IndeterminateProgressRing(start=False)
         self.ring.setFixedSize(36, 36)
         self.ring.setStrokeWidth(3)
         lay.addWidget(self.ring, 0, Qt.AlignHCenter)
         self.icon = IconWidget(FIF.SEARCH)
         self.icon.setFixedSize(32, 32)
         lay.addWidget(self.icon, 0, Qt.AlignHCenter)
-        self.title = BodyLabel("")
+        self.title = ElidedBodyLabel("")
+        self.title.setTextFormat(Qt.PlainText)
         self.title.setAlignment(Qt.AlignCenter)
-        lay.addWidget(self.title, 0, Qt.AlignHCenter)
+        lay.addWidget(self.title)
         self.hint = CaptionLabel("")
         self.hint.setTextColor(*_FAINT)
         self.hint.setAlignment(Qt.AlignCenter)
@@ -249,8 +346,8 @@ class _Overlay(QWidget):
         self.ring.stop()
         self.ring.hide()
         self.icon.show()
-        self.title.setText(f"没有找到与「{keyword}」匹配的进程")
-        self.hint.setText("试试其他名称，或输入 PID 搜索")
+        self.title.setText(f"没有找到与「{keyword}」匹配的进程" if len(keyword) <= 30 else "没有找到匹配的进程")
+        self.hint.setText("试试其他名称、PID 或程序路径")
         self.show()
 
     def hide_all(self) -> None:
@@ -261,13 +358,18 @@ class _Overlay(QWidget):
 # ---------------------------------------------------------------- 页面
 class ProcessPage(BasePage):
     REFRESH_MS = 2500
+    TRAFFIC_MS = 2000
+    SUBTITLE = "查看正在运行的进程，右键可结束进程或打开文件位置"
 
     def __init__(self, parent=None):
-        super().__init__("processPage", "进程管理",
-                         "查看正在运行的进程，右键可结束进程或打开文件位置", parent)
-        self._rows: list = []
-        self._paths: dict[int, str] = {}
-        self._exe_cache: dict = {}
+        super().__init__("processPage", "进程管理", self.SUBTITLE, parent)
+        self.traffic_btn = PushButton(FIF.WIFI, "进程网速")
+        self.traffic_btn.clicked.connect(self._toggle_traffic)
+        self.actions.addWidget(self.traffic_btn)
+        self._session: TrafficSession | None = None
+        self._traffic: Snapshot | None = None
+        self._refresh_pending = False
+        self._rows: list[processes.ProcessRow] = []
         self._icon_cache: dict[str, QIcon] = {}
         self._icon_provider = QFileIconProvider()
         self._fallback_icon = FIF.APPLICATION.icon()
@@ -277,6 +379,9 @@ class ProcessPage(BasePage):
         self._sort = "memory"
         self._worker: TaskWorker | None = None
         self._loaded = False
+        self._program_count = 0
+        self._top_cpu = None
+        self._top_mem = None
         self._own_pid = os.getpid()
 
         self._build_summary()
@@ -284,12 +389,16 @@ class ProcessPage(BasePage):
         self._build_table()
 
         self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
         self._timer.setInterval(self.REFRESH_MS)
         self._timer.timeout.connect(self.refresh)
         self._filter_timer = QTimer(self)
         self._filter_timer.setSingleShot(True)
-        self._filter_timer.setInterval(160)
-        self._filter_timer.timeout.connect(self._populate)
+        self._filter_timer.setInterval(120)
+        self._filter_timer.timeout.connect(self._apply_filter)
+        self.search.textChanged.connect(self._queue_filter)
+        self.search.returnPressed.connect(self._apply_filter)
+        self.search.searchSignal.connect(self._apply_filter)
 
     # ---------------- 构建
     def _build_summary(self) -> None:
@@ -306,26 +415,41 @@ class ProcessPage(BasePage):
         bar = QHBoxLayout()
         bar.setSpacing(10)
         self.search = SearchLineEdit()
-        self.search.setPlaceholderText("搜索进程名称或 PID")
-        self.search.setFixedWidth(280)
-        self.search.textChanged.connect(lambda _t: self._filter_timer.start())
-        bar.addWidget(self.search)
+        self.search.setPlaceholderText("搜索名称、PID 或路径")
+        self.search.setMinimumWidth(150)
+        self.search.setMaximumWidth(280)
+        QShortcut(QKeySequence.Find, self, self._focus_search,
+                  context=Qt.WidgetWithChildrenShortcut)
+        bar.addWidget(self.search, 3)
 
-        sort_lab = CaptionLabel("排序")
+        sort_lab = self.sort_label = CaptionLabel("排序")
         sort_lab.setTextColor(*_SUB)
         bar.addSpacing(6)
         bar.addWidget(sort_lab)
         self.seg = SegmentedWidget()
         for key, text in (("memory", "内存"), ("cpu", "CPU"), ("name", "名称")):
-            self.seg.addItem(key, text, onClick=lambda k=key: self._set_sort(k))
-        self.seg.setCurrentItem("memory")
+            self.seg.addItem(key, text)
+        self.seg.setCurrentItem(self._sort)
+        self.seg.currentItemChanged.connect(self._set_sort)
         self.seg.setFixedWidth(200)
         bar.addWidget(self.seg)
-        bar.addStretch(1)
 
-        self.count_label = CaptionLabel("")
+        self.traffic_seg = SegmentedWidget()
+        for key, text in (("speed", "网速"), ("download", "下载"),
+                          ("upload", "上传"), ("total", "总流量")):
+            self.traffic_seg.addItem(key, text)
+        self.traffic_seg.setCurrentItem("speed")
+        self.traffic_seg.currentItemChanged.connect(self._traffic_sort_changed)
+        self.traffic_seg.hide()
+        bar.addWidget(self.traffic_seg)
+
+        self.count_label = ElidedCaptionLabel("")
+        self.count_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.count_label.setTextColor(*_FAINT)
-        bar.addWidget(self.count_label)
+        bar.addWidget(self.count_label, 2)
+        self.interval_label = CaptionLabel(f"·　每 {self.REFRESH_MS / 1000:g} 秒刷新")
+        self.interval_label.setTextColor(*_FAINT)
+        bar.addWidget(self.interval_label)
         bar.addSpacing(4)
         self.refresh_btn = PushButton(FIF.SYNC, "刷新")
         self.refresh_btn.clicked.connect(self.refresh)
@@ -337,11 +461,11 @@ class ProcessPage(BasePage):
         grid = QGridLayout(self.table_box)
         grid.setContentsMargins(0, 0, 0, 0)
 
-        t = TableWidget()
+        t = TableView()
         self.table = t
-        t.setItemDelegate(_ProcDelegate(t))
-        t.setColumnCount(4)
-        t.setHorizontalHeaderLabels(["进程", "PID", "CPU", "内存　"])
+        self._model = _ProcessModel(t)
+        t.setModel(self._model)
+        t.setItemDelegate(_ProcDelegate(t, self._icon_for))
         t.verticalHeader().hide()
         t.verticalHeader().setDefaultSectionSize(40)
         t.setBorderVisible(True)
@@ -356,13 +480,8 @@ class ProcessPage(BasePage):
         t.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         h = t.horizontalHeader()
         h.setSectionResizeMode(COL_NAME, QHeaderView.Stretch)
-        for col, w in ((COL_PID, 96), (COL_CPU, 170), (COL_MEM, 190)):
-            h.setSectionResizeMode(col, QHeaderView.Fixed)
-            t.setColumnWidth(col, w)
+        self._set_column_widths()
         h.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-        for col in (COL_PID, COL_CPU, COL_MEM):
-            hi = t.horizontalHeaderItem(col)
-            hi.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
         h.setMinimumHeight(38)
         t.setContextMenuPolicy(Qt.CustomContextMenu)
         t.customContextMenuRequested.connect(self._show_menu)
@@ -371,22 +490,110 @@ class ProcessPage(BasePage):
 
         self.overlay = _Overlay()
         grid.addWidget(self.overlay, 0, 0)
-        self.overlay.show_loading()
 
-        self._num_font = num_font(13)
         self.vbox.addWidget(self.table_box)
+
+    def _set_column_widths(self):
+        widths = {4: (96, 170, 190), 5: (88, 116, 116, 140), 3: (96, 190)}
+        for col, width in enumerate(widths[self._model.columnCount()], start=1):
+            self.table.horizontalHeader().setSectionResizeMode(col, QHeaderView.Fixed)
+            self.table.setColumnWidth(col, width)
+
+    # ---------------- 按需进程流量
+    def show_traffic(self):
+        """从网络页跳转时清除上次 PID 筛选，显示完整排行。"""
+        self.search.clear()
+        if self._session is None:
+            self._toggle_traffic()
+
+    def _toggle_traffic(self):
+        if self._session is None:
+            self._session = TrafficSession()
+            self._set_traffic(Snapshot(warming=True))
+        else:
+            self._close_traffic()
+        self._populate()
+        self._update_summary()
+        self.table.scrollToTop()
+        if self._worker is not None:
+            self._refresh_pending = True
+        else:
+            self.refresh()
+
+    def _close_traffic(self):
+        if self._session is None:
+            return
+        # 原生会话可能仍在启动或收尾，关闭工作也交给主窗口能追踪的子线程。
+        worker = TaskWorker(self._session.close, parent=self)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+        self._session = None
+        self._set_traffic(None)
+
+    def _set_traffic(self, snapshot):
+        prev = self._traffic
+        self._traffic = snapshot
+        enabled = snapshot is not None
+        fallback = enabled and snapshot.connections is not None
+        rates = enabled and not fallback
+        if rates != (prev is not None and prev.connections is None):
+            if rates:
+                self.c_count.set_heading("会话流量", FIF.WIFI, "")
+                self.c_cpu.set_heading("下载", FIF.DOWN, "")
+                self.c_mem.set_heading("上传", FIF.UP, "")
+            else:
+                self.c_count.set_heading("进程总数", FIF.APPLICATION, "个")
+                self.c_cpu.set_heading("总 CPU 占用", FIF.SPEED_HIGH, "%")
+                self.c_mem.set_heading("总内存占用", FIF.TILES, "GB")
+        self.traffic_btn.setText("返回进程" if enabled else "进程网速")
+        self.seg.setVisible(not enabled)
+        self.traffic_seg.setVisible(rates)
+        self.sort_label.setVisible(not fallback)
+        self.interval_label.setText(f"·　每 {(self.TRAFFIC_MS if rates else self.REFRESH_MS) / 1000:g} 秒刷新")
+        subtitle = self.SUBTITLE
+        if enabled:
+            subtitle = snapshot.note or "TCP / UDP 含本机回环，排行仅列运行中的进程，离开页面结束统计"
+        self.subtitle_label.setText(subtitle)
+
+    def _traffic_sort_changed(self):
+        self._populate()
+        self.table.scrollToTop()
+
+    def _traffic_summary(self):
+        if self._traffic.warming:
+            for card in (self.c_count, self.c_cpu, self.c_mem):
+                card.value.set_value("—", "")
+                card.sub.setText("")
+            self.c_count.sub.setText("正在等待首轮网络数据…")
+            return
+        total = self._traffic.totals
+        self.c_count.value.set_value(*fmt_bytes(total.total).split())
+        self.c_count.sub.setText(f"{len(self._traffic.rates)} 个进程有流量")
+        for card, speed, amount in ((self.c_cpu, total.download, total.received),
+                                    (self.c_mem, total.upload, total.sent)):
+            card.value.set_value(*(fmt_bytes(round(speed)) + "/s").split())
+            card.sub.setText("累计 " + fmt_bytes(amount))
 
     # ---------------- 可见性 / 尺寸
     def showEvent(self, e) -> None:
         super().showEvent(e)
         self._fit_table()
-        if not self._timer.isActive():
-            self._timer.start()
+        if self._loaded:
+            self._populate()
+        else:
+            self.overlay.show_loading()
         self.refresh()
 
     def hideEvent(self, e) -> None:
         super().hideEvent(e)
+        self.shutdown()
+
+    def shutdown(self):
         self._timer.stop()
+        self._filter_timer.stop()
+        self.overlay.hide_all()
+        self._refresh_pending = False
+        self._close_traffic()
 
     def resizeEvent(self, e) -> None:
         super().resizeEvent(e)
@@ -394,6 +601,9 @@ class ProcessPage(BasePage):
 
     def _fit_table(self) -> None:
         """让表格填满页面剩余高度，避免页面与表格双重滚动。"""
+        self.interval_label.setVisible(self.viewport().width() >= 880)
+        self.search.setPlaceholderText("搜索名称、PID 或路径" if self.viewport().width() >= 800
+                                       else "名称/PID/路径")
         top = self.table_box.mapTo(self.view, QPoint(0, 0)).y()
         avail = self.viewport().height() - top - 28
         h = max(360, avail)
@@ -410,37 +620,80 @@ class ProcessPage(BasePage):
         if mem is not None:
             self._sys_mem = mem
             self._mem_total = mem.total_bytes or self._mem_total
-        self._update_summary()
+        if self.isVisible() and self._session is None:
+            self._update_summary()
 
     def refresh(self) -> None:
-        if self._worker is not None and self._worker.isRunning():
+        if not self.isVisible() or self._worker is not None:
             return
+        self._timer.stop()
         self.refresh_btn.setEnabled(False)
-        w = TaskWorker(_collect, self._exe_cache)
+        w = TaskWorker(_collect, self._session, parent=self)
         w.done.connect(self._on_loaded)
         w.failed.connect(self._on_failed)
-        w.finished.connect(lambda: self.refresh_btn.setEnabled(True))
+        w.finished.connect(self._on_finished)
         self._worker = w
         w.start()
 
+    def _on_finished(self) -> None:
+        self._worker.deleteLater()
+        self._worker = None
+        self.refresh_btn.setEnabled(True)
+        if self.isVisible():
+            if self._refresh_pending:
+                self._refresh_pending = False
+                self.refresh()
+            else:
+                self._timer.start()
+
     def _on_failed(self, msg: str) -> None:
-        if not self._loaded:
+        self._timer.setInterval(self.REFRESH_MS)
+        if self.isVisible() and self._session is not None:
+            self._set_traffic(Snapshot(warming=True, note="读取进程流量失败，稍后自动重试"))
+            self._populate()
+            self._update_summary()
+        if self.isVisible() and not self._loaded:
             self.overlay.show_empty("")
             self.overlay.title.setText("读取进程列表失败")
             self.overlay.hint.setText(msg)
 
     def _on_loaded(self, result: dict) -> None:
-        first = not self._loaded
+        if not self.isVisible() or result.get("session") is not self._session:
+            return
+        # 首轮建立 CPU 基线。与后续采样共用可取消的定时器，切走时不再唤醒。
+        self._timer.setInterval(self.REFRESH_MS if self._loaded else 900)
         self._loaded = True
         self._rows = result["rows"]
-        self._paths = result["paths"]
+        if self._session is not None:
+            self._set_traffic(result["traffic"])
+            if self._traffic.connections is None:
+                self._timer.setInterval(self.TRAFFIC_MS)
         if result.get("mem_total"):
             self._mem_total = self._mem_total or result["mem_total"]
         self._populate()
+        self._program_count = len({r.name.casefold() for r in self._rows})
+        self._top_cpu = max((r for r in self._rows if r.pid), key=lambda r: r.cpu_percent,
+                            default=None)
+        self._top_mem = self._rows[0] if self._rows else None
         self._update_summary()
-        if first:
-            # 第一次采集只建立了 CPU 基线（全部为 0），稍后再取一次得到真实读数
-            QTimer.singleShot(900, self.refresh)
+
+    def _focus_search(self) -> None:
+        self.search.setFocus()
+        self.search.selectAll()
+
+    def _queue_filter(self, text: str) -> None:
+        if not self.isVisible():
+            return
+        if text:
+            self._filter_timer.start()
+        else:
+            self._apply_filter()
+
+    def _apply_filter(self) -> None:
+        self._filter_timer.stop()
+        if self.isVisible():
+            self._populate()
+            self.table.scrollToTop()
 
     def _set_sort(self, key: str) -> None:
         if key != self._sort:
@@ -449,16 +702,26 @@ class ProcessPage(BasePage):
             self.table.scrollToTop()
 
     def _sorted_filtered(self) -> list:
-        kw = self.search.text().strip().lower()
+        kw = self.search.text().strip().casefold()
         rows = self._rows
         if kw:
-            rows = [r for r in rows if kw in r.name.lower() or kw in str(r.pid)]
+            rows = [r for r in rows if kw in r.name.casefold() or kw in str(r.pid)
+                    or kw in r.path.casefold()]
+        if self._traffic is not None:
+            if self._traffic.connections is not None:
+                return sorted(rows, key=lambda r: -self._traffic.connections.get(r.pid, 0))
+            sort = self.traffic_seg.currentRouteKey()
+            def score(row):
+                data = self._traffic.rates.get(row.pid, _IDLE)
+                value = data.download + data.upload if sort == "speed" else getattr(data, sort)
+                return -value, -data.total
+            return sorted(rows, key=score)
         if self._sort == "cpu":
             # 「System Idle Process」代表空闲时间而非真实负载，放到最后
             return sorted(rows, key=lambda r: (r.pid == 0, -r.cpu_percent, -r.memory_bytes))
         if self._sort == "name":
             return sorted(rows, key=lambda r: (r.name.lower(), r.pid))
-        return sorted(rows, key=lambda r: -r.memory_bytes)
+        return rows  # 后台按内存降序采集，过滤保持原顺序
 
     ICON_CACHE_LIMIT = 160
 
@@ -486,43 +749,17 @@ class ProcessPage(BasePage):
         rows = self._sorted_filtered()
         sel_pid = self._selected_pid()
         scroll = t.verticalScrollBar().value()
-        mem_total = self._mem_total or 1
-
-        t.setUpdatesEnabled(False)
-        t.blockSignals(True)
-        try:
-            t.setRowCount(len(rows))
-            sel_row = -1
-            for i, r in enumerate(rows):
-                path = self._paths.get(r.pid, "")
-                name_it = self._item(i, COL_NAME)
-                if name_it.text() != r.name:
-                    name_it.setText(r.name)
-                if name_it.data(ROLE_PID) != r.pid or name_it.data(Qt.UserRole) != path:
-                    name_it.setIcon(self._icon_for(path))
-                    name_it.setData(Qt.UserRole, path)
-                name_it.setData(ROLE_PID, r.pid)
-                name_it.setToolTip(path or r.name)
-
-                pid_it = self._item(i, COL_PID)
-                pid_it.setText(str(r.pid))
-                cpu_it = self._item(i, COL_CPU)
-                cpu_it.setData(ROLE_VALUE, r.cpu_percent)
-                cpu_it.setData(ROLE_TEXT, f"{r.cpu_percent:.1f}%")
-                mem_it = self._item(i, COL_MEM)
-                mem_it.setData(ROLE_VALUE, r.memory_bytes / mem_total * 100.0)
-                mem_it.setData(ROLE_TEXT, fmt_bytes(r.memory_bytes))
-                if r.pid == sel_pid:
-                    sel_row = i
-        finally:
-            t.blockSignals(False)
-            t.setUpdatesEnabled(True)
-
-        if sel_row >= 0:
-            t.selectRow(sel_row)
-        else:
-            t.clearSelection()
-        t.verticalScrollBar().setValue(scroll)
+        previous_headers = self._model.headers
+        if self._model.replace(rows, self._mem_total, self._traffic):
+            if self._model.headers != previous_headers:
+                self._set_column_widths()
+            if sel_pid is not None:
+                sel_row = next((i for i, r in enumerate(rows) if r.pid == sel_pid), None)
+                if sel_row is None:
+                    t.clearSelection()
+                else:
+                    t.selectRow(sel_row)
+            t.verticalScrollBar().setValue(scroll)
 
         kw = self.search.text().strip()
         if not rows and kw:
@@ -531,34 +768,23 @@ class ProcessPage(BasePage):
             self.overlay.hide_all()
         total = len(self._rows)
         txt = (f"显示 {len(rows)} / {total} 个进程" if kw else f"共 {total} 个进程")
-        self.count_label.setText(txt + "　·　每 2.5 秒刷新")
-
-    def _item(self, row: int, col: int) -> QTableWidgetItem:
-        it = self.table.item(row, col)
-        if it is None:
-            it = QTableWidgetItem()
-            if col == COL_PID:
-                it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-                it.setFont(self._num_font)
-            elif col == COL_NAME:
-                it.setTextAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-            self.table.setItem(row, col, it)
-        return it
+        self.count_label.setText(txt)
 
     def _update_summary(self) -> None:
+        if self._traffic is not None and self._traffic.connections is None:
+            self._traffic_summary()
+            return
         rows = self._rows
-        if rows:
+        if self._loaded:
             self.c_count.value.set_value(str(len(rows)))
-            names = {r.name.lower() for r in rows}
-            self.c_count.sub.setText(f"{len(names)} 个不同程序")
+            self.c_count.sub.setText(f"{self._program_count} 个不同程序")
         cpu = self._sys_cpu
         if cpu is None and rows:
-            cpu = min(100.0, sum(r.cpu_percent for r in rows))
+            cpu = min(100.0, sum(r.cpu_percent for r in rows if r.pid))
         if cpu is not None:
             self.c_cpu.value.set_value(f"{cpu:.0f}")
-        if rows:
-            real = [r for r in rows if r.pid > 0] or rows
-            top = max(real, key=lambda r: r.cpu_percent)
+        top = self._top_cpu
+        if top is not None:
             if top.cpu_percent >= 0.1:
                 self.c_cpu.sub.setText(f"最高：{top.name}　{top.cpu_percent:.1f}%")
             else:
@@ -569,30 +795,26 @@ class ProcessPage(BasePage):
         elif rows:
             used = sum(r.memory_bytes for r in rows)
             self.c_mem.value.set_value(f"{used / 1024 ** 3:.1f}")
-        if rows:
-            top = max(rows, key=lambda r: r.memory_bytes)
+        top = self._top_mem
+        if top is not None:
             pct = f"已用 {mem.percent:.0f}%　·　" if mem is not None else ""
             self.c_mem.sub.setText(f"{pct}最高：{top.name}　{fmt_bytes(top.memory_bytes)}")
 
     # ---------------- 右键菜单与操作
     def _selected_pid(self) -> int | None:
-        rows = self.table.selectionModel().selectedRows() if self.table.selectionModel() else []
-        if not rows:
-            return None
-        it = self.table.item(rows[0].row(), COL_NAME)
-        return it.data(ROLE_PID) if it is not None else None
+        rows = self.table.selectionModel().selectedRows()
+        return rows[0].data(ROLE_PID) if rows else None
 
     def _show_menu(self, pos) -> None:
         idx = self.table.indexAt(pos)
         if not idx.isValid():
             return
         self.table.selectRow(idx.row())
-        it = self.table.item(idx.row(), COL_NAME)
-        pid = it.data(ROLE_PID)
-        name = it.text()
-        path = it.data(Qt.UserRole) or ""
+        row = self._model.rows[idx.row()]
+        pid, name, path = row.pid, row.name, row.path
 
         menu = RoundMenu(parent=self)
+        menu.setAttribute(Qt.WA_DeleteOnClose)
         a_kill = Action(FIF.CLOSE, "结束进程", triggered=lambda: self._end_process(pid, name))
         a_open = Action(FIF.FOLDER, "打开文件位置", triggered=lambda: self._open_location(path))
         a_open.setEnabled(bool(path))

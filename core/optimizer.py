@@ -126,9 +126,9 @@ _TEMP_KEYS = ("user_temp", "windows_temp", "thumbnails")
 _LAST_RUN_FILE = "optimize_last.json"
 
 
-def temp_size() -> int:
+def temp_size(*, cancel=None) -> int:
     """一键优化「清理临时文件」可处理的体积（只读扫描）。"""
-    return sum(max(t.size_bytes, 0) for t in disk_cleaner.scan(keys=_TEMP_KEYS))
+    return sum(max(t.size_bytes, 0) for t in disk_cleaner.scan(keys=_TEMP_KEYS, cancel=cancel))
 
 
 def startup_counts() -> tuple[int, int]:

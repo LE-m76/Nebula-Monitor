@@ -14,6 +14,37 @@ _VIRTUAL_HINTS = (
 )
 # 采样间隔超过该值（页面隐藏后重新显示、监控暂停等）时，只重建基线，不报告速率
 GAP_SECONDS = 6.0
+METADATA_SECONDS = 4.0
+
+
+def capture_counters():
+    """主采集线程获取网卡快照，供同一帧的网络页复用。差分基线仍各自维护。"""
+    counters = psutil.net_io_counters(pernic=True)
+    sampler = _SHARED
+    if sampler is not None:
+        # 单次赋值发布完整快照，生产者和消费者都不修改 counters。
+        sampler._snapshot = time.monotonic(), counters
+    return counters
+
+
+def traffic_delta(current, previous):
+    if previous is None:
+        return 0, 0
+    # 计数器重置后的读数就是此段时间内的有效增量。
+    sent = current.bytes_sent - previous.bytes_sent
+    received = current.bytes_recv - previous.bytes_recv
+    return (sent if sent >= 0 else current.bytes_sent,
+            received if received >= 0 else current.bytes_recv)
+
+
+def _is_gap(dt):
+    if dt is None or dt <= 0:
+        return True
+    if dt <= GAP_SECONDS:
+        return False
+    # 10 秒刷新也是有效的连续采样，给调度抖动保留余量。
+    from core.config import get_settings
+    return dt > get_settings().refresh_ms / 1000 * 1.5
 
 
 def adapter_kind(name: str) -> str:
@@ -67,39 +98,51 @@ class NetworkSampler:
         self.started = None
         self.gap = True
         self.interval = None
+        self._snapshot = None
+        self._metadata_at = None
+        self._addresses = {}
+        self._states = {}
+
+    def _refresh_metadata(self, now):
+        """地址和链路信息变化较慢。查询失败后下一帧重试。"""
+        self._metadata_at = now
+        try:
+            self._addresses = psutil.net_if_addrs()
+        except (OSError, psutil.Error):
+            self._addresses = {}
+            self._metadata_at = None
+        try:
+            self._states = psutil.net_if_stats()
+        except (OSError, psutil.Error):
+            self._states = {}
+            self._metadata_at = None
 
     def sample(self):
         now = time.monotonic()
-        counters = psutil.net_io_counters(pernic=True)
-        try:
-            addresses = psutil.net_if_addrs()
-        except (OSError, psutil.Error):
-            addresses = {}
-        try:
-            states = psutil.net_if_stats()
-        except (OSError, psutil.Error):
-            states = {}
+        snapshot = self._snapshot
+        if (snapshot is not None and 0 <= now - snapshot[0] < .25
+                and (self.time is None or snapshot[0] > self.time)):
+            now, counters = snapshot
+        else:
+            counters = psutil.net_io_counters(pernic=True)
         dt = now - self.time if self.time is not None else None
-        self.gap = dt is None or dt > GAP_SECONDS
+        self.gap = _is_gap(dt)
+        if (self.gap or self._metadata_at is None or now - self._metadata_at >= METADATA_SECONDS
+                or counters.keys() != self.previous.keys()):
+            self._refresh_metadata(now)
         if not self.gap:
             self.interval = dt if self.interval is None else self.interval * .7 + dt * .3
         if self.started is None:
             self.started = time.time()
         rows = []
         for name, c in counters.items():
-            old = self.previous.get(name)
-            if old is None:
-                d_sent = d_recv = 0
-            else:
-                # 计数器变小说明网卡被重置：重置后的读数就是这段时间的流量
-                d_sent = c.bytes_sent - old.bytes_sent if c.bytes_sent >= old.bytes_sent else c.bytes_sent
-                d_recv = c.bytes_recv - old.bytes_recv if c.bytes_recv >= old.bytes_recv else c.bytes_recv
+            d_sent, d_recv = traffic_delta(c, self.previous.get(name))
             total = self.totals.setdefault(name, [0, 0])
             total[0] += d_sent
             total[1] += d_recv
             rate_dt = None if self.gap else max(dt, .001)
-            state = states.get(name)
-            ipv4, ipv6, mac = _split_addresses(addresses.get(name, []))
+            state = self._states.get(name)
+            ipv4, ipv6, mac = _split_addresses(self._addresses.get(name, []))
             kind = adapter_kind(name)
             rows.append(dict(
                 name=name, kind=kind, virtual=kind in ("虚拟", "回环"),

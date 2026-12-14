@@ -583,6 +583,7 @@ class NetworkPage(FeaturePage):
         self._down_hist: deque[float] = deque(maxlen=self.HISTORY)
         self._up_hist: deque[float] = deque(maxlen=self.HISTORY)
         self.status.hide()
+        self.traffic_btn = self.button("进程网速", self._open_traffic)
         self.tabs = SegmentedWidget()
         for key, label in (("monitor", "实时流量"), ("links", "网络连接"), ("tools", "网络工具")):
             self.tabs.addItem(key, label)
@@ -590,14 +591,17 @@ class NetworkPage(FeaturePage):
         self.vbox.addWidget(self.tabs, 0, Qt.AlignLeft)
         self.sections: dict[str, QWidget] = {}
         self._build_monitor()
-        self._build_links()
-        self.build_tools()
         self.connection_timer = QTimer(self)
         self.connection_timer.setInterval(10000)
         self.connection_timer.timeout.connect(self.refresh_connections)
         self.tabs.currentItemChanged.connect(self.show_section)
         self.tabs.setCurrentItem("monitor")
         self.show_section("monitor")
+
+    def _open_traffic(self):
+        host = self.window()
+        host.goto("process")
+        host.page("process").show_traffic()
 
     def _section(self, key: str) -> QVBoxLayout:
         box = QWidget()
@@ -823,6 +827,13 @@ class NetworkPage(FeaturePage):
 
     # ============================================================ 分页切换 / 生命周期
     def show_section(self, key):
+        if key not in self.sections:
+            if key == "links":
+                self._build_links()
+            elif key == "tools":
+                self.build_tools()
+            else:
+                return
         self.active_section = key
         for name, box in self.sections.items():
             box.setVisible(name == key)
@@ -846,11 +857,12 @@ class NetworkPage(FeaturePage):
     def hideEvent(self, e):
         self.connection_timer.stop()
         # 连接列表随时可以重新读取：隐藏时释放，减少常驻内存
-        self.links, self.filtered = [], []
-        self.connections.setRowCount(0)
-        self.connections.hide()
-        self.links_empty.setText("正在读取网络连接…")
-        self.links_empty.show()
+        if "links" in self.sections:
+            self.links, self.filtered = [], []
+            self.connections.setRowCount(0)
+            self.connections.hide()
+            self.links_empty.setText("正在读取网络连接…")
+            self.links_empty.show()
         super().hideEvent(e)
 
     def shutdown(self):
@@ -971,6 +983,8 @@ class NetworkPage(FeaturePage):
         self.run(connections, self._show_connections, self.refresh_btn, on_error=self._links_failed)
 
     def _links_failed(self, message):
+        if not self.isVisible() or self.active_section != "links":
+            return
         text = _strip_error(message)
         self.links_count.setText("")
         if not self.links:
@@ -980,7 +994,7 @@ class NetworkPage(FeaturePage):
         notify(self, "error", "无法读取网络连接", text)
 
     def _show_connections(self, rows):
-        if not self.isVisible():
+        if not self.isVisible() or self.active_section != "links":
             return
         # 活跃连接排在前面，其次是监听端口，UDP 无状态端点最后
         rows.sort(key=lambda r: (STATE_RANK.get(r[5], 2), r[0].casefold(), r[3]))
@@ -1036,11 +1050,12 @@ class NetworkPage(FeaturePage):
     def _goto_process(self, row, column):
         if not 0 <= row < len(self.filtered):
             return
+        pid = self.filtered[row][1]  # 切页的 hideEvent 会清空连接表。
         host = self.window()
         host.goto('process')
         p = host.page('process')
         if p and hasattr(p, 'search'):
-            p.search.setText(self.filtered[row][1])
+            p.search.setText(pid)
 
     # ============================================================ 工具：通用
     def _busy(self, button, text, fn, done, *, progress=None, on_error=None):

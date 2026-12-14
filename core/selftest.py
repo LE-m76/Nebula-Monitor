@@ -6,6 +6,32 @@ import time
 from pathlib import Path
 
 
+def _test_paste(app, panel, settle):
+    """在离屏剪贴板上验证实际 Windows 识别路径，不向翻译服务发请求。"""
+    from PySide6.QtCore import Qt, QEvent
+    from PySide6.QtGui import QFont, QImage, QKeyEvent, QPainter
+    assert app.platformName() == "offscreen"
+    image = QImage(560, 120, QImage.Format_ARGB32)
+    image.fill(Qt.white)
+    with QPainter(image) as painter:
+        painter.setFont(QFont("Arial", 31))
+        painter.drawText(30, 72, "Nebula 123")
+    app.clipboard().setImage(image)
+    try:
+        app.sendEvent(panel.input, QKeyEvent(QEvent.KeyPress, Qt.Key_V, Qt.ControlModifier))
+        deadline = time.monotonic() + 25
+        while panel._operation and time.monotonic() < deadline:
+            settle(.05)
+        if "123" not in panel.input.toPlainText():
+            raise RuntimeError(panel.status.text())
+        if hasattr(panel, "run_btn"):
+            assert panel.run_btn.isEnabled() and panel.output.document().isEmpty()
+        else:
+            assert panel.copy_btn.isEnabled()
+    finally:
+        app.clipboard().clear()
+
+
 def run(destination):
     os.environ['QT_QPA_PLATFORM']='offscreen'
     os.environ['QT_QPA_FONTDIR']=os.path.join(os.environ.get('WINDIR',r'C:\Windows'),'Fonts')
@@ -13,7 +39,7 @@ def run(destination):
     os.environ['APPDATA']=scratch.name
     from PySide6.QtWidgets import QApplication
     from ui.main_window import MainWindow,PAGES
-    from ui.feature_base import FeaturePage
+    from PySide6.QtCore import QEvent
     from core.config import get_settings
     get_settings().theme_mode='light'
     app=QApplication([])
@@ -46,6 +72,20 @@ def run(destination):
             try:
                 hub.open_tool(key)
                 settle()
+                if key in ("translate", "ocr"):
+                    _test_paste(app, hub.current_panel, settle)
+                    report["clipboard_ocr" if key == "translate" else "local_ocr"] = True
+                    win.grab().save(str(destination / f"{key}.png"))
+                elif key == "clipboard":
+                    panel = hub.current_panel
+                    assert app.platformName() == "offscreen"
+                    assert not panel.history.enabled
+                    app.clipboard().setText("Nebula test")
+                    panel.capture.click()
+                    assert panel.text.toPlainText() == "Nebula test"
+                    panel.history.clear()
+                    app.clipboard().clear()
+                    report["clipboard"] = True
                 report['tools'].append(name)
             except Exception as exc:
                 report['errors'].append(f'{name}: {exc}')
@@ -60,7 +100,10 @@ def run(destination):
                                                      url=updates.RELEASE_ROOT, new=True, asset=None)
                 dialog = UpdateDialog(win)
                 dialog.open()
-                settle(.4)
+                deadline = time.monotonic() + 8
+                while (not dialog.details or dialog.worker) and time.monotonic() < deadline:
+                    settle(.1)
+                settle(.25)
                 assert dialog.details and dialog.details["tag"] == "v9.9.9"
                 assert win.stackedWidget.currentWidget().objectName() == "settings"
                 win.grab().save(str(destination / "update-dialog.png"))
@@ -70,19 +113,15 @@ def run(destination):
                 dialog.done(0) if "dialog" in locals() else None
         except Exception as exc:
             report["errors"].append(f"更新弹窗: {exc}")
-        # Hardware workers have bounded deadlines; let them finish before Qt teardown.
-        deadline=time.monotonic()+85
-        while time.monotonic()<deadline:
-            active=[w for p in win.findChildren(FeaturePage) for w in p._tasks if w.isRunning()]
-            if not active:
-                break
-            settle(.1)
-        report['errors'].extend('worker timeout' for w in active if w.isRunning())
     finally:
-        (destination/'report.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
-        hub=win.page('tools')
-        if hub:
-            hub.shutdown()
         win._quit()
-        settle(.4)
+        deadline = time.monotonic() + 85
+        while not win._quitting and time.monotonic() < deadline:
+            settle(.1)
+        if not win._quitting:
+            report['errors'].append('worker timeout')
+        else:
+            win.deleteLater()
+            app.sendPostedEvents(None, QEvent.DeferredDelete)
+        (destination/'report.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
     return 1 if report['errors'] else 0

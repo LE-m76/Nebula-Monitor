@@ -11,10 +11,12 @@
 from __future__ import annotations
 
 import ctypes
+import fnmatch
 import os
 import subprocess
 import tempfile
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor
+from functools import partial
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -244,44 +246,39 @@ def build_targets() -> list[CleanTarget]:
     return targets
 
 
-def _dir_size(path: str, globs: tuple[str, ...] = ()) -> tuple[int, int]:
-    """统计目录下文件总大小与文件数；跳无权限/占用项。globs 非空时只统计匹配的文件。"""
-    total = 0
-    count = 0
-    root = Path(path)
-    if not root.exists():
-        return 0, 0
-    if globs:
-        import fnmatch
-
-        for dirpath, _dirs, files in os.walk(root, onerror=lambda e: None):
-            for name in files:
-                if not any(fnmatch.fnmatch(name, g) for g in globs):
-                    continue
-                fp = os.path.join(dirpath, name)
-                try:
-                    if os.path.islink(fp):
+def _dir_size(path: str, globs: tuple[str, ...] = (), cancel=None) -> tuple[int, int]:
+    """复用 Windows 枚举时已有的文件大小，避免对每个文件再查询两次。"""
+    total = count = 0
+    pending = [path]
+    while pending:
+        if cancel is not None and cancel.is_set():
+            raise CancelledError()
+        folder = pending.pop()
+        try:
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    if cancel is not None and cancel.is_set():
+                        raise CancelledError()
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            if not hasattr(entry, "is_junction") or not entry.is_junction():
+                                pending.append(entry.path)
+                        elif not globs or any(fnmatch.fnmatch(entry.name, g) for g in globs):
+                            total += entry.stat(follow_symlinks=False).st_size
+                            count += 1
+                    except OSError:
                         continue
-                    total += os.path.getsize(fp)
-                    count += 1
-                except (OSError, PermissionError):
-                    continue
-        return total, count
-    for dirpath, _dirs, files in os.walk(root, onerror=lambda e: None):
-        for name in files:
-            fp = os.path.join(dirpath, name)
-            try:
-                if os.path.islink(fp):
-                    continue
-                total += os.path.getsize(fp)
-                count += 1
-            except (OSError, PermissionError):
-                continue
+        except OSError:
+            continue
     return total, count
 
 
-def _measure(target: CleanTarget) -> CleanTarget:
+def _measure(target: CleanTarget, *, cancel=None) -> CleanTarget:
     """统计单个清理项（供线程池并行调用）。"""
+    if cancel is not None and cancel.is_set():
+        raise CancelledError()
     if target.key == "recycle_bin":
         target.size_bytes, target.file_count = _recycle_bin_size()
         return target
@@ -289,7 +286,7 @@ def _measure(target: CleanTarget) -> CleanTarget:
     count = 0
     for p in target.paths:
         if os.path.isdir(p):
-            s, c = _dir_size(p, target.globs)
+            s, c = _dir_size(p, target.globs, cancel)
             total += s
             count += c
     target.size_bytes = total
@@ -297,7 +294,7 @@ def _measure(target: CleanTarget) -> CleanTarget:
     return target
 
 
-def scan(keys=None, progress=None) -> list[CleanTarget]:
+def scan(keys=None, progress=None, *, cancel=None) -> list[CleanTarget]:
     """只读扫描白名单项的大小与文件数（多目录并行统计，比单线程快 2~3 倍）。
 
     keys：只扫描这些 key（None 表示全部）；progress(str)：开始前回调一次说明文案。
@@ -310,7 +307,7 @@ def scan(keys=None, progress=None) -> list[CleanTarget]:
         progress(f"{len(targets)} 个项目")
     if targets:
         with ThreadPoolExecutor(max_workers=min(4, len(targets))) as executor:
-            list(executor.map(_measure, targets))
+            list(executor.map(partial(_measure, cancel=cancel), targets))
     return targets
 
 

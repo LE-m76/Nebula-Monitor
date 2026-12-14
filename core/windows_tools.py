@@ -4,18 +4,40 @@ from ctypes import wintypes as w
 import json
 import os
 import subprocess
+import time
 import winreg
+from concurrent.futures import CancelledError
 
 
-def powershell(script, timeout=35):
+def powershell(script, timeout=35, *, cancel=None):
     import base64
     wrapper = "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); $ProgressPreference='SilentlyContinue'; try { & {\n"+script+"\n} } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }"
     encoded = base64.b64encode(wrapper.encode("utf-16le")).decode("ascii")
-    result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Mta", "-OutputFormat", "Text", "-EncodedCommand", encoded],
-                            capture_output=True, timeout=timeout, creationflags=subprocess.CREATE_NO_WINDOW)
-    if result.returncode:
-        raise RuntimeError(result.stderr.decode("utf-8", errors="replace").strip() or "Windows 查询失败")
-    return result.stdout.decode("utf-8-sig", errors="replace").strip()
+    args = ["powershell.exe", "-NoProfile", "-NonInteractive", "-Mta",
+            "-OutputFormat", "Text", "-EncodedCommand", encoded]
+    if cancel is not None and cancel.is_set():
+        raise CancelledError()
+    # 退出时只中止本次只读查询的子进程，不必等待 WinRT 的完整超时。
+    with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          creationflags=subprocess.CREATE_NO_WINDOW) as proc:
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            cancelled = cancel is not None and cancel.is_set()
+            if cancelled or remaining <= 0:
+                proc.kill()
+                proc.communicate()
+                if cancelled:
+                    raise CancelledError()
+                raise subprocess.TimeoutExpired(args, timeout)
+            try:
+                stdout, stderr = proc.communicate(timeout=min(.25, remaining) if cancel is not None else remaining)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        if proc.returncode:
+            raise RuntimeError(stderr.decode("utf-8", errors="replace").strip() or "Windows 查询失败")
+        return stdout.decode("utf-8-sig", errors="replace").strip()
 
 
 _BT_SCRIPT = r'''
@@ -148,7 +170,7 @@ def _bt_category(row):
     return "other"
 
 
-def _bluetooth_pnp_devices():
+def _bluetooth_pnp_devices(*, cancel=None):
     """通过 PnP 读取当前存在的设备，作为 WinRT 查询失败时的回退。"""
     script = r'''
 $ErrorActionPreference = 'Continue'
@@ -224,7 +246,7 @@ $rows = @($devs | ForEach-Object {
 })
 ConvertTo-Json -InputObject $rows -Compress -Depth 4
 '''
-    raw = powershell(script, timeout=20)
+    raw = powershell(script, timeout=20, cancel=cancel)
     rows = json.loads(raw or "[]")
     if isinstance(rows, dict):
         rows = [rows]
@@ -238,7 +260,7 @@ ConvertTo-Json -InputObject $rows -Compress -Depth 4
     return result
 
 
-def bluetooth_devices():
+def bluetooth_devices(*, cancel=None):
     """枚举当前已连接的蓝牙设备（经典 + LE）。
 
     返回按名称排序的字典列表：name, device_id, transport（经典蓝牙 / 低功耗 LE）,
@@ -247,9 +269,9 @@ def bluetooth_devices():
     phone / other）。同一地址的多个端点会合并为一台设备。
     """
     try:
-        rows = json.loads(powershell(_BT_SCRIPT, timeout=56) or "[]")
+        rows = json.loads(powershell(_BT_SCRIPT, timeout=56, cancel=cancel) or "[]")
     except (RuntimeError, subprocess.TimeoutExpired, ValueError):
-        rows = _bluetooth_pnp_devices()
+        rows = _bluetooth_pnp_devices(cancel=cancel)
         for row in rows:
             row["le"] = row.get("transport") == "蓝牙 LE"
             row["hints"] = [row["class"]] if row.get("class") else []
@@ -280,7 +302,7 @@ def bluetooth_devices():
     return sorted(result, key=lambda r: (r.get("name") or "").casefold())
 
 
-def bluetooth_radio_state():
+def bluetooth_radio_state(*, cancel=None):
     """蓝牙无线电状态：on / off / disabled / none（无蓝牙适配器）/ unknown。"""
     script = r'''
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
@@ -292,7 +314,7 @@ $bt = @($task.Result | Where-Object { [string]$_.Kind -eq 'Bluetooth' })
 if (-not $bt.Count) { 'none' } elseif (@($bt | Where-Object { [string]$_.State -eq 'On' }).Count) { 'on' } else { ([string]$bt[0].State).ToLower() }
 '''
     try:
-        state = powershell(script, timeout=20).strip().lower()
+        state = powershell(script, timeout=20, cancel=cancel).strip().lower()
     except Exception:  # noqa: BLE001
         return "unknown"
     return state if state in ("on", "off", "disabled", "none") else "unknown"

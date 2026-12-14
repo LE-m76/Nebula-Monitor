@@ -93,7 +93,7 @@ class HashView(ToolView):
         side.body.addWidget(BodyLabel("算法"))
         self.seg = SegmentedWidget()
         for text, key in self.ALGOS:
-            self.seg.addItem(key, text, onClick=lambda k=key: self._set_algo(k))
+            self.seg.addItem(key, text, onClick=lambda _checked=False, k=key: self._set_algo(k))
         self.seg.setCurrentItem("sha256")
         side.body.addWidget(self.seg)
         side.body.addWidget(BodyLabel("预期校验值（可选）"))
@@ -846,7 +846,7 @@ class ImageView(ToolView):
         side.body.addWidget(BodyLabel("旋转"))
         self.rot_seg = SegmentedWidget()
         for key, text, deg in self.ROTATIONS:
-            self.rot_seg.addItem(key, text, onClick=lambda d=deg: self._set_rotation(d))
+            self.rot_seg.addItem(key, text, onClick=lambda _checked=False, d=deg: self._set_rotation(d))
         self.rot_seg.setCurrentItem("0")
         side.body.addWidget(self.rot_seg)
         self.crop_sw = switch(False)

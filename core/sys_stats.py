@@ -12,6 +12,8 @@ from functools import lru_cache
 
 import psutil
 
+from core.network import capture_counters, traffic_delta
+
 
 @dataclass
 class CpuStats:
@@ -180,21 +182,37 @@ def collect_memory() -> MemStats:
     return stats
 
 
+_partition_cache = None
+
+
+def _partitions():
+    """只缓存昂贵的分区枚举。盘符改变时立即重读，定期兜底检查同盘符换盘。"""
+    global _partition_cache
+    mask = _ct.windll.kernel32.GetLogicalDrives() if os.name == "nt" else 0
+    now = time.monotonic()
+    cached = _partition_cache
+    if mask and cached and cached[0] == mask and 0 <= now - cached[1] < 30:
+        return cached[2]
+    parts = psutil.disk_partitions(all=False)
+    _partition_cache = mask, now, parts
+    return parts
+
+
 def collect_disks() -> list[DiskStats]:
     disks: list[DiskStats] = []
     seen: set[str] = set()
-    for part in psutil.disk_partitions(all=False):
+    for part in _partitions():
         # 跳过光驱、虚拟盘等不可用设备
         if part.fstype in ("", "iso9660", "udf", "cdrom"):
-            continue
-        try:
-            usage = psutil.disk_usage(part.mountpoint)
-        except (OSError, PermissionError):
             continue
         key = part.mountpoint
         if key in seen:
             continue
         seen.add(key)
+        try:
+            usage = psutil.disk_usage(key)
+        except OSError:
+            continue
         disks.append(
             DiskStats(
                 device=part.device,
@@ -222,12 +240,19 @@ class IoStats:
 _io_last: dict = {}
 
 
+def prime_counters() -> None:
+    """启动、恢复采集时重建差分基线，避免把暂停时段的平均值当成当前速率。"""
+    _io_last.clear()
+    psutil.cpu_percent(interval=None)
+    psutil.cpu_percent(interval=None, percpu=True)
+
+
 def collect_io() -> IoStats:
     """采集网络 / 磁盘吞吐速率；首次调用只建立基线，速率为 0。"""
     now = time.monotonic()
     stats = IoStats()
     try:
-        net = psutil.net_io_counters()
+        net = capture_counters()
     except Exception:
         net = None
     try:
@@ -238,17 +263,20 @@ def collect_io() -> IoStats:
     prev = _io_last.get("t")
     if prev is not None:
         dt = max(now - prev, 1e-3)
-        if net is not None and _io_last.get("net") is not None:
-            p = _io_last["net"]
-            stats.net_up_bps = max(net.bytes_sent - p.bytes_sent, 0) / dt
-            stats.net_down_bps = max(net.bytes_recv - p.bytes_recv, 0) / dt
+        if net and _io_last.get("net"):
+            # 先逐网卡差分再汇总，插拔网卡时不会把历史累计流量算成瞬时流量。
+            previous = _io_last["net"]
+            for name, counter in net.items():
+                sent, received = traffic_delta(counter, previous.get(name))
+                stats.net_up_bps += sent / dt
+                stats.net_down_bps += received / dt
         if disk is not None and _io_last.get("disk") is not None:
             p = _io_last["disk"]
             stats.disk_read_bps = max(disk.read_bytes - p.read_bytes, 0) / dt
             stats.disk_write_bps = max(disk.write_bytes - p.write_bytes, 0) / dt
-    if net is not None:
-        stats.net_sent_total = net.bytes_sent
-        stats.net_recv_total = net.bytes_recv
+    if net:
+        stats.net_sent_total = sum(c.bytes_sent for c in net.values())
+        stats.net_recv_total = sum(c.bytes_recv for c in net.values())
     _io_last.update({"t": now, "net": net, "disk": disk})
     return stats
 

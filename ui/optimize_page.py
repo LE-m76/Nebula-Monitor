@@ -17,6 +17,7 @@ from __future__ import annotations
 import math
 import os
 import time
+from threading import Event
 
 from PySide6.QtCore import Qt, QPointF, QRectF, QTimer, Signal, QSize
 from PySide6.QtGui import QColor, QPainter, QPen, QFont, QFontMetricsF
@@ -639,6 +640,7 @@ class OptimizePage(BasePage):
         self._disk_free_pct: float | None = None
         self._temp_bytes: int | None = None
         self._temp_scanning = False
+        self._stop_scan = Event()
         self._temp_scanned_at = 0.0
         self._startup: tuple[int, int] | None = None
         self._last: dict | None = None
@@ -988,8 +990,7 @@ class OptimizePage(BasePage):
                     or self._autostart_busy() or self._workers)
 
     def shutdown(self) -> None:
-        for w in list(self._workers):
-            w.wait(3000)
+        self._stop_scan.set()
 
     # ------------------------------------------------------------ 通用
     def _start(self, w: TaskWorker) -> TaskWorker:
@@ -1058,12 +1059,12 @@ class OptimizePage(BasePage):
         self.last_detail.show()
 
     def _scan_temp(self) -> None:
-        if self._temp_scanning:
+        if self._temp_scanning or self._stop_scan.is_set():
             return
         self._temp_scanning = True
         if self._temp_bytes is None:
             self.m_temp.set("…", "", "正在扫描")
-        w = TaskWorker(optimizer.temp_size)
+        w = TaskWorker(optimizer.temp_size, cancel=self._stop_scan)
         w.done.connect(self._on_temp)
         w.failed.connect(lambda _m: self._on_temp(None))
         self._start(w)

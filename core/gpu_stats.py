@@ -17,8 +17,24 @@ class GpuStats:
     note: str = "当前仅支持 NVIDIA 显卡的占用率/显存读取"
 
 
-_state = {"ready": False, "lib": None, "handle": None, "name": ""}
+_state = {"ready": False, "lib": None, "handle": None, "name": "", "driver": None}
 _FIRST_FAIL = "NVML 不可用：未安装 NVIDIA 驱动或非 N 卡"
+
+
+def _close_library() -> None:
+    lib = _state["lib"]
+    _state.update(lib=None, handle=None, name="", driver=None)
+    if lib is not None:
+        try:
+            lib.nvmlShutdown()
+        except Exception:
+            pass
+
+
+def shutdown() -> None:
+    """采集线程结束时归还 NVML 初始化引用，下次启动再探测设备。"""
+    _close_library()
+    _state["ready"] = False
 
 
 def _init() -> bool:
@@ -34,9 +50,10 @@ def _init() -> bool:
             import pynvml as lib  # type: ignore
 
         lib.nvmlInit()
-        if lib.nvmlDeviceGetCount() == 0:
-            return False
         _state["lib"] = lib
+        if lib.nvmlDeviceGetCount() == 0:
+            _close_library()
+            return False
         _state["handle"] = lib.nvmlDeviceGetHandleByIndex(0)
         try:
             raw = lib.nvmlDeviceGetName(_state["handle"])
@@ -45,10 +62,14 @@ def _init() -> bool:
             _state["name"] = str(raw).strip() or "NVIDIA GPU"
         except Exception:
             _state["name"] = "NVIDIA GPU"
+        try:
+            ver = lib.nvmlSystemGetDriverVersion()
+            _state["driver"] = ver.decode() if isinstance(ver, bytes) else str(ver)
+        except Exception:
+            _state["driver"] = None
         return True
     except Exception:
-        _state["lib"] = None
-        _state["handle"] = None
+        _close_library()
         return False
 
 
@@ -78,15 +99,7 @@ def collect_gpu() -> GpuStats:
         except Exception:
             stats.temp_c = None
 
-        if stats.driver_version is None:
-            try:
-                ver = lib.nvmlSystemGetDriverVersion()
-                stats.driver_version = (
-                    ver.decode() if isinstance(ver, bytes) else str(ver)
-                )
-            except Exception:
-                stats.driver_version = None
-
+        stats.driver_version = _state["driver"]
         stats.available = True
         stats.note = ""
         return stats

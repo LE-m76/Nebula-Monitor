@@ -5,6 +5,15 @@ import json
 import os
 from dataclasses import dataclass, asdict, field
 
+FLOAT_METRICS = {"cpu": "CPU", "mem": "内存", "gpu": "GPU", "net": "网络上下行", "disk": "磁盘读写"}
+DEFAULT_METRICS = ("cpu", "mem", "gpu", "net")
+
+
+def valid_metrics(items) -> list[str]:
+    if not isinstance(items, (list, tuple)):
+        return list(DEFAULT_METRICS)
+    return list(dict.fromkeys(k for k in items if isinstance(k, str) and k in FLOAT_METRICS)) or list(DEFAULT_METRICS)
+
 
 def _config_dir() -> str:
     base = os.environ.get("APPDATA") or os.path.expanduser("~")
@@ -63,6 +72,9 @@ class Settings:
     alert_disk: int = 95
     alert_duration: int = 15
     alert_cooldown: int = 300
+    bluetooth_alerts: bool = False
+    bluetooth_threshold: int = 20
+    capture_hotkey: bool = False
     # 工具页记忆
     convert_format: str = "WEBP"
     convert_quality: int = 88
@@ -77,6 +89,7 @@ class Settings:
     last_route: str = ""
     # 性能浮窗
     floating_layout: str = "compact"      # compact / detail
+    floating_metrics: list[str] = field(default_factory=lambda: list(DEFAULT_METRICS))
     floating_opacity: int = 90
     floating_locked: bool = False
     floating_pos: list = field(default_factory=list)
@@ -95,7 +108,9 @@ class Settings:
         self.window_opacity = max(85, min(100, int(self.window_opacity)))
         self.convert_quality = max(40, min(100, int(self.convert_quality)))
         self.convert_max_side = max(0, min(20000, int(self.convert_max_side)))
-        self.last_page = max(0, min(10, int(self.last_page)))
+        self.last_page = max(0, min(12, int(self.last_page)))
+        self.floating_metrics = valid_metrics(self.floating_metrics)
+        self.bluetooth_threshold = max(5, min(50, int(self.bluetooth_threshold)))
         self.alert_duration = max(0,min(300,int(self.alert_duration)))
         self.alert_cooldown = max(30,min(3600,int(self.alert_cooldown)))
         if self.floating_layout not in ("compact", "detail"):

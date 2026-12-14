@@ -335,7 +335,7 @@ class ImageConversionPanel(QWidget):
         b.addLayout(row)
         self.fmt_seg = SegmentedWidget()
         for name in image_convert.FORMATS:
-            self.fmt_seg.addItem(name, name, onClick=lambda n=name: self._on_format(n))
+            self.fmt_seg.addItem(name, name, onClick=lambda _checked=False, n=name: self._on_format(n))
         b.addWidget(self.fmt_seg)
         self.fmt_note = self._caption()
         b.addWidget(self.fmt_note)

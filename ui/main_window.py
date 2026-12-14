@@ -5,16 +5,15 @@ import os
 import sys
 import time
 
-from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QSize, Qt, QTimer
-from PySide6.QtGui import QAction, QCursor, QIcon, QColor
+from PySide6.QtCore import QEvent, QObject, QRect, Qt, QThread, QTimer
+from PySide6.QtGui import QIcon, QColor, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QSystemTrayIcon, QApplication,
+    QWidget, QDialog, QVBoxLayout, QHBoxLayout, QSystemTrayIcon, QApplication,
 )
 from qfluentwidgets import (
     FluentWindow, NavigationItemPosition, FluentIcon as FIF, RoundMenu, Action,
     TransparentToolButton, PillPushButton, PushButton, CaptionLabel, setTheme, Theme,
     setThemeColor, qconfig, isDarkTheme, ToolTipFilter, ToolTipPosition,
-    SystemThemeListener,
 )
 
 from core.config import get_settings
@@ -22,6 +21,7 @@ from core import memory_cleaner
 from core.sys_stats import fmt_bytes
 from workers.poller import StatsPoller
 from ui import theme
+from ui.bluetooth_monitor import BluetoothMonitor
 from ui.common import TaskWorker, notify
 
 
@@ -39,6 +39,8 @@ PAGES = [
     ("process", FIF.APPLICATION, "进程管理", "ui.process_page:ProcessPage"),
     ("network", FIF.WIFI, "网络", "ui.network_page:NetworkPage"),
     ("devices", FIF.BLUETOOTH, "设备", "ui.device_page:DevicePage"),
+    ("battery", FIF.LEAF, "电池管理", "ui.battery_page:BatteryPage"),
+    ("hardware", FIF.IOT, "硬件信息", "ui.hardware_page:HardwarePage"),
     ("storage", FIF.FOLDER, "空间分析", "ui.storage_page:StoragePage"),
     ("history", FIF.HISTORY, "历史记录", "ui.history_page:HistoryPage"),
     ("startup", FIF.POWER_BUTTON, "启动项", "ui.startup_page:StartupPage"),
@@ -50,8 +52,13 @@ PAGES = [
 
 
 def apply_theme_mode(mode: str) -> None:
-    setTheme({"light": Theme.LIGHT, "dark": Theme.DARK}.get(mode, Theme.AUTO),
-             save=False, lazy=True)
+    target = {"light": Theme.LIGHT, "dark": Theme.DARK}.get(mode)
+    if target is None:
+        scheme = QApplication.styleHints().colorScheme()
+        target = {Qt.ColorScheme.Light: Theme.LIGHT,
+                  Qt.ColorScheme.Dark: Theme.DARK}.get(scheme, Theme.AUTO)
+    if qconfig.themeMode.value != target:
+        setTheme(target, save=False, lazy=True)
 
 
 class _NoTipFilter(QObject):
@@ -63,6 +70,19 @@ class _NoTipFilter(QObject):
             QToolTip.hideText()
             return True
         return False
+
+
+def running_workers(root: QWidget) -> set[QThread]:
+    """统一检查 Qt 子线程和页面持有的无父对象任务，涵盖批量图片转换。"""
+    threads = set(root.findChildren(QThread))
+    for widget in [root, *root.findChildren(QWidget)]:
+        for attr in ("_tasks", "_workers", "_detail_workers"):
+            threads.update(getattr(widget, attr, ()) or ())
+        for attr in ("_worker", "_job"):
+            worker = getattr(widget, attr, None)
+            if isinstance(worker, QThread):
+                threads.add(worker)
+    return {thread for thread in threads if isinstance(thread, QThread) and thread.isRunning()}
 
 
 class LazyPage(QWidget):
@@ -81,7 +101,7 @@ class LazyPage(QWidget):
         if self.page is None:
             module, cls = self._target.split(":")
             mod = __import__(module, fromlist=[cls])
-            self.page = getattr(mod, cls)()
+            self.page = getattr(mod, cls)(parent=self)
             self.layout().addWidget(self.page)
             if self._on_created:
                 self._on_created(self.page)
@@ -108,15 +128,7 @@ class LazyPage(QWidget):
                     return True
             except Exception:
                 return True
-        from PySide6.QtCore import QThread
-        for w in [page, *page.findChildren(QWidget)]:
-            for name in ("_tasks", "_workers", "_detail_workers"):
-                if any(isinstance(t, QThread) and t.isRunning() for t in getattr(w, name, []) or []):
-                    return True
-            t = getattr(w, "_worker", None)
-            if isinstance(t, QThread) and t.isRunning():
-                return True
-        return any(t.isRunning() for t in page.findChildren(QThread))
+        return bool(running_workers(page))
 
     def release(self) -> bool:
         """销毁闲置页面以回收内存；下次显示时会重新创建。"""
@@ -165,12 +177,18 @@ class MainWindow(FluentWindow):
         super().__init__()
         self.cfg = get_settings()
         self._paused = False
-        self._theme_listener = None
         self._quitting = False
+        self._closing = False
         self._last_auto_clean = 0.0
         self._alert_last: dict[str, float] = {}
         self._alert_since: dict[str, float] = {}
         self.floating = None
+        self._capture = None
+        self._global_capture_key = None
+        self._local_capture_key = QShortcut(QKeySequence("Ctrl+Alt+Q"), self,
+                                            activated=self.start_screen_translation)
+        self.bluetooth = BluetoothMonitor(self)
+        self.bluetooth.alert.connect(self._low_battery)
         self._workers: list[TaskWorker] = []
         self._last_data: dict | None = None
 
@@ -183,7 +201,7 @@ class MainWindow(FluentWindow):
             lp = LazyPage(name, target, on_created=self._on_page_created)
             self.lazy.append(lp)
             pos = (NavigationItemPosition.BOTTOM if name == "settings"
-                   else NavigationItemPosition.TOP)
+                   else NavigationItemPosition.SCROLL)
             self.addSubInterface(lp, icon, text, pos)
         self.navigationInterface.addItem(
             routeKey="theme_toggle",
@@ -198,6 +216,10 @@ class MainWindow(FluentWindow):
         for w in self.navigationInterface.findChildren(QWidget):
             w.setToolTip("")
             w.installEventFilter(self._no_tip)
+        self._route_timer = QTimer(self)
+        self._route_timer.setSingleShot(True)
+        self._route_timer.setInterval(350)
+        self._route_timer.timeout.connect(self._save_route)
         self.stackedWidget.currentChanged.connect(self._on_page_changed)
 
         self._build_titlebar_tools()
@@ -205,7 +227,6 @@ class MainWindow(FluentWindow):
         # ---- 采集 ----
         self.poller = StatsPoller(interval_ms=self.cfg.refresh_ms)
         self.poller.stats_ready.connect(self._on_stats)
-        self.poller.start()
 
         # 每分钟回收一次长时间未访问的页面
         self._gc_timer = QTimer(self)
@@ -213,14 +234,14 @@ class MainWindow(FluentWindow):
         self._gc_timer.timeout.connect(self._release_idle_pages)
         self._gc_timer.start()
 
-        # 空闲（鼠标 15 秒没动）时把工作集交还系统，内存回落且不影响操作手感
-        self._idle_pos = QCursor.pos()
-        self._idle_ticks = 0
-        self._idle_trimmed = False
-        self._idle_timer = QTimer(self)
-        self._idle_timer.setInterval(4000)
-        self._idle_timer.timeout.connect(self._check_idle)
-        self._idle_timer.start()
+        # 仅隐藏一段时间后归还工作集，避免阅读/键盘操作时强制换页。
+        self._hidden_timer = QTimer(self)
+        self._hidden_timer.setSingleShot(True)
+        self._hidden_timer.setInterval(self.HIDDEN_RELEASE_SECONDS * 1000)
+        self._hidden_timer.setTimerType(Qt.PreciseTimer)
+        self._hidden_timer.timeout.connect(self._release_idle_pages)
+        self._sync_poll_mode()
+        self.poller.start()
 
         self.tray = None
         self._init_tray()
@@ -228,7 +249,7 @@ class MainWindow(FluentWindow):
 
         # 主题变化时重绘所有自绘控件
         qconfig.themeChanged.connect(self._repaint_all)
-        self._sync_theme_listener()
+        QApplication.styleHints().colorSchemeChanged.connect(self._system_theme_changed)
 
         old_routes = ('overview','process','clean','optimize','tools','settings')
         route = self.cfg.last_route or old_routes[min(self.cfg.last_page,5)]
@@ -289,7 +310,6 @@ class MainWindow(FluentWindow):
         tb.hBoxLayout.insertWidget(tb.hBoxLayout.count() - 1, box, 0, Qt.AlignVCenter)
 
     def _on_page_created(self, page) -> None:
-        name = page.objectName()
         if hasattr(page, "on_changed"):           # 设置页
             page.on_changed = self._apply_settings
         if hasattr(page, "set_animated"):
@@ -298,18 +318,22 @@ class MainWindow(FluentWindow):
             page.set_history(self.cfg.history_points)
         if self._last_data is not None and hasattr(page, "update_data"):
             page.update_data(self._last_data)
-        _ = name
 
     def _on_page_changed(self, idx: int) -> None:
         if 0 <= idx < len(PAGES):
             self.cfg.last_page = idx
             self.cfg.last_route = PAGES[idx][0]
-            self.cfg.save()
+            self._route_timer.start()
+            if self.cfg.last_route != "settings":
+                nav = self.navigationInterface
+                nav.panel.scrollArea.ensureWidgetVisible(nav.widget(self.cfg.last_route), 0, 4)
         # 切换页面时立刻收起悬停气泡，避免它在屏幕上闪一下
         from PySide6.QtWidgets import QToolTip
         QToolTip.hideText()
-        # 切走 2 秒后回收一次闲置页面，把不用的界面还给系统
-        QTimer.singleShot(2000, self._release_idle_pages)
+
+    def _save_route(self) -> None:
+        self._route_timer.stop()
+        self.cfg.save()
 
     def page(self, name: str):
         for lp in self.lazy:
@@ -329,6 +353,7 @@ class MainWindow(FluentWindow):
             from ui.desktop_tools import FloatingMonitor
             self.floating = FloatingMonitor()
             self.floating.navigate.connect(self._floating_goto)
+            self.floating.customize.connect(self.edit_floating_layout)
             if hasattr(self.floating, "clickThroughChanged") and hasattr(self, "act_click_through"):
                 self.floating.clickThroughChanged.connect(self.act_click_through.setVisible)
             self.floating.closed.connect(lambda: (self._sync_floating_actions(False),
@@ -357,24 +382,84 @@ class MainWindow(FluentWindow):
         self._show_window()
         self.goto(name)
 
+    def _low_battery(self, message):
+        if self._closing:
+            return
+        if self.tray is not None and self.tray.isVisible():
+            self.tray.showMessage("蓝牙设备电量低", message, QSystemTrayIcon.Warning, 6000)
+        elif self.isVisible():
+            notify(self, "warning", "蓝牙设备电量低", message, duration=6000)
+
+    def _sync_capture_key(self):
+        if not self.cfg.capture_hotkey or self._closing:
+            if self._global_capture_key is not None:
+                self._global_capture_key.release()
+            self._local_capture_key.setEnabled(not self._closing)
+            return
+        if self._global_capture_key is None:
+            from ui.capture_key import CaptureKey
+            self._global_capture_key = CaptureKey()
+            self._global_capture_key.activated.connect(self.start_screen_translation)
+        registered = self._global_capture_key.register()
+        self._local_capture_key.setEnabled(not registered)
+        if not registered:
+            self.cfg.capture_hotkey = False
+            self.cfg.save()
+            settings = self.page("settings")
+            if settings is not None:
+                settings.load_values()
+            QTimer.singleShot(0, self._capture_key_unavailable)
+
+    def _capture_key_unavailable(self):
+        if self.isVisible():
+            notify(self, "warning", "全局快捷键不可用", "Ctrl+Alt+Q 注册失败，仍可在主窗口内使用。")
+        elif self.tray is not None:
+            self.tray.showMessage("全局快捷键不可用", "Ctrl+Alt+Q 注册失败，仍可在主窗口内使用。")
+
+    def start_screen_translation(self):
+        if (self._closing or QApplication.activeModalWidget() is not None
+                or any(dialog.isVisible() for dialog in self.findChildren(QDialog))):
+            return
+        if self._capture is None:
+            from ui.screen_capture import ScreenCapture
+            self._capture = ScreenCapture(self)
+            self._capture.captured.connect(self._translate_capture)
+            self._capture.cancelled.connect(self._capture_cancelled)
+        if not self._capture.active:
+            # 在主窗口内触发时临时让出桌面，其他应用中的全局快捷键保持原窗口状态。
+            self._capture.start(hide_window=self.isActiveWindow())
+
+    def _capture_cancelled(self):
+        if not self._closing and self._capture.error:
+            self._show_window()
+            notify(self, "error", "无法截图", self._capture.error)
+
+    def _translate_capture(self, image):
+        if self._closing or image.isNull():
+            return
+        self._show_window()
+        self.goto("tools")
+        hub = self.page("tools")
+        hub.open_tool("translate")
+        hub.current_panel.translate_image(image)
+
+    def edit_floating_layout(self):
+        from ui.floating_layout import LayoutDialog
+        self._show_window()
+        dialog = LayoutDialog(self.cfg, self)
+        try:
+            if dialog.exec():
+                self.cfg.floating_layout = dialog.layout_name()
+                self.cfg.floating_metrics = dialog.selected()
+                self.cfg.save()
+                if self.floating is not None:
+                    self.floating.apply_layout(self.cfg.floating_layout, self.cfg.floating_metrics)
+        finally:
+            dialog.deleteLater()
+
     # ================================================================ 资源回收
     PAGE_IDLE_SECONDS = 90         # 窗口可见时：超过 90 秒未打开的页面被回收
     HIDDEN_RELEASE_SECONDS = 45    # 窗口隐藏到托盘 45 秒后：回收概览以外的全部页面
-
-    def _check_idle(self) -> None:
-        """鼠标静止约 15 秒才归还工作集，避免操作过程中反复换页导致卡顿。"""
-        pos = QCursor.pos()
-        if pos != self._idle_pos:
-            self._idle_pos = pos
-            self._idle_ticks = 0
-            self._idle_trimmed = False
-            return
-        if self._idle_trimmed:
-            return
-        self._idle_ticks += 1
-        if self._idle_ticks >= 2:          # 鼠标静止约 8 秒
-            self._idle_trimmed = True
-            self._trim_memory()
 
     def _release_idle_pages(self) -> None:
         now = time.monotonic()
@@ -389,12 +474,13 @@ class MainWindow(FluentWindow):
             idle = now - getattr(lp, "last_seen", now)
             if hidden_long or idle >= self.PAGE_IDLE_SECONDS:
                 released += lp.release()
-        if released or hidden_long:
-            self._trim_memory()
+        if hidden_long and (released or self.sender() is self._hidden_timer):
+            QTimer.singleShot(0, self._trim_memory)
 
-    @staticmethod
-    def _trim_memory() -> None:
+    def _trim_memory(self) -> None:
         """回收 Python 垃圾并把本进程的空闲工作集交还系统。"""
+        if self._hidden_since is None:
+            return
         import gc
         gc.collect()
         if os.name == "nt":
@@ -421,17 +507,19 @@ class MainWindow(FluentWindow):
             if self._hidden_since is None:
                 self._hidden_since = time.monotonic()
                 # 隐藏后稍等片刻再回收，避免来回切换时反复重建
-                QTimer.singleShot(self.HIDDEN_RELEASE_SECONDS * 1000 + 500,
-                                  self._release_idle_pages)
+                self._hidden_timer.start()
         else:
+            self._hidden_timer.stop()
             self._hidden_since = None
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
         self._sync_poll_mode()
-        # 隐藏期间概览没有刷新，用最近一次数据立即补一帧
-        if self._last_data is not None and self.lazy and self.lazy[0].page is not None:
-            self.lazy[0].page.update_data(self._last_data)
+        # 只有隐藏期间跳过的快照才需要补上，避免重复记录最后一个数据点。
+        overview = self.lazy[0].page
+        if overview is not None and self._last_data is not None and self.cfg.pause_when_hidden:
+            if overview.latest_sample is not self._last_data:
+                overview.update_data(self._last_data)
 
     def hideEvent(self, event) -> None:
         super().hideEvent(event)
@@ -443,7 +531,7 @@ class MainWindow(FluentWindow):
 
     # ================================================================ 数据
     def _on_stats(self, data: dict) -> None:
-        if self._paused:
+        if self._paused or self._closing:
             return
         self._last_data = data
         if self.floating is not None and self.floating.isVisible():
@@ -510,30 +598,19 @@ class MainWindow(FluentWindow):
     # ================================================================ 操作
     def _toggle_pause(self) -> None:
         self._paused = not self._paused
+        self.poller.set_paused(self._paused)
         self.pause_btn.setIcon(FIF.PLAY if self._paused else FIF.PAUSE)
         self.live.set_state(not self._paused, self.cfg.refresh_ms)
         if self.tray is not None:
             self.act_pause.setText("继续监控" if self._paused else "暂停监控")
 
-    def _sync_theme_listener(self) -> None:
-        """「跟随系统」时监听 Windows 主题变化，其它模式停掉监听线程。"""
-        listener = getattr(self, "_theme_listener", None)
+    def _system_theme_changed(self, _scheme) -> None:
         if self.cfg.theme_mode == "auto":
-            if listener is None:
-                try:
-                    self._theme_listener = SystemThemeListener(self)
-                    self._theme_listener.start()
-                except Exception:
-                    self._theme_listener = None
-        elif listener is not None:
-            listener.terminate()
-            listener.wait(500)
-            self._theme_listener = None
+            apply_theme_mode("auto")
 
     def _toggle_theme(self) -> None:
         self.cfg.theme_mode = "light" if isDarkTheme() else "dark"
         self.cfg.save()
-        self._sync_theme_listener()
         apply_theme_mode(self.cfg.theme_mode)
         settings = self.page("settings")
         if settings is not None and hasattr(settings, "load_values"):
@@ -585,9 +662,12 @@ class MainWindow(FluentWindow):
     # ================================================================ 设置
     def _apply_settings(self) -> None:
         self.cfg = get_settings()
-        setThemeColor(QColor(self.cfg.accent), save=False, lazy=True)
+        accent = QColor(self.cfg.accent)
+        if accent != QColor(theme.accent()):
+            setThemeColor(accent, save=False, lazy=True)
+            self._repaint_all()
         apply_theme_mode(self.cfg.theme_mode)
-        self._sync_theme_listener()
+        self.stackedWidget.setAnimationEnabled(self.cfg.animations)
         try:
             self.setMicaEffectEnabled(self.cfg.mica_effect)
         except Exception:
@@ -595,6 +675,10 @@ class MainWindow(FluentWindow):
         self.setWindowOpacity(self.cfg.window_opacity / 100.0)
         self.poller.set_interval(self.cfg.refresh_ms)
         self.live.set_state(not self._paused, self.cfg.refresh_ms)
+        self._sync_capture_key()
+        self.bluetooth.configure(self.cfg.bluetooth_alerts, self.cfg.bluetooth_threshold)
+        if self.floating is not None:
+            self.floating.apply_layout(self.cfg.floating_layout, self.cfg.floating_metrics)
         for lp in self.lazy:
             if lp.page is None:
                 continue
@@ -604,7 +688,6 @@ class MainWindow(FluentWindow):
                 lp.page.set_history(self.cfg.history_points)
         if self.tray is not None:
             self.tray.setVisible(self.cfg.tray_show)
-        self._repaint_all()
 
     # ================================================================ 托盘
     def _init_tray(self) -> None:
@@ -617,6 +700,8 @@ class MainWindow(FluentWindow):
 
             menu = RoundMenu(parent=self)
             menu.addAction(Action(FIF.HOME, "显示主窗口", triggered=self._show_window))
+            menu.addAction(Action(FIF.CLIPPING_TOOL, "截图翻译",
+                                  triggered=lambda: QTimer.singleShot(150, self.start_screen_translation)))
             menu.addAction(Action(FIF.BROOM, "立即释放内存", triggered=self._quick_clean))
             self.act_floating = Action(FIF.PIN, "显示性能浮窗", triggered=self.toggle_floating)
             menu.addAction(self.act_floating)
@@ -647,6 +732,8 @@ class MainWindow(FluentWindow):
                 self._show_window()
 
     def _show_window(self) -> None:
+        if self._closing:
+            return
         if self.isMinimized():
             self.showNormal()
         else:
@@ -678,45 +765,35 @@ class MainWindow(FluentWindow):
             self._quit()
 
     def _quit(self) -> None:
-        # Keep the event loop alive while cancellable jobs wind down. Never destroy running QThreads.
-        from ui.feature_base import FeaturePage
-        for page in self.findChildren(FeaturePage):
-            if hasattr(page,'cancel'):
-                page.cancel.set()
-        for widget in self.findChildren(QWidget):
-            cancel = getattr(widget,'_cancel',None)
-            if hasattr(cancel,'set'):
-                cancel.set()
-        for lp in self.lazy:
-            if lp.page is not None and hasattr(lp.page,'shutdown'):
-                lp.page.shutdown()
-        running = [w for w in self.findChildren(__import__('PySide6.QtCore',fromlist=['QThread']).QThread)
-                   if w.isRunning() and w is not getattr(self,'_theme_listener',None)]
-        # Workers without a Qt parent are held by their page's lists.
-        from PySide6.QtCore import QThread
-        for widget in [self,*self.findChildren(QWidget)]:
-            for name in ('_tasks','_workers','_detail_workers'):
-                running.extend(w for w in getattr(widget,name,[]) if isinstance(w,QThread) and w.isRunning())
-            w = getattr(widget,'_worker',None)
-            if isinstance(w,QThread) and w.isRunning():
-                running.append(w)
-        self.poller.stop()
-        if running or self.poller.isRunning():
-            self.hide()
-            QTimer.singleShot(300,self._quit)
+        if self._closing:
             return
-        self._quitting = True
+        self._closing = True
+        self._sync_capture_key()
+        if self._capture is not None and self._capture.active:
+            self._capture.cancel()
+        self.bluetooth.shutdown()
+        if getattr(self, "clipboard_history", None) is not None:
+            self.clipboard_history.enable(False)
+            self.clipboard_history.clear()
+        self._gc_timer.stop()
+        self.poller.stop()
+        self.hide()
+        self._hidden_timer.stop()
+        if self._route_timer.isActive():
+            self._save_route()
+        for lp in self.lazy:
+            if lp.page is not None and hasattr(lp.page, "shutdown"):
+                lp.page.shutdown()
         if self.floating is not None:
             self.floating.close()
-        try:
-            self.poller.stop()
-            self.poller.wait(1500)
-            for w in list(self._workers):
-                w.wait(3000)
-            if self._theme_listener is not None:
-                self._theme_listener.terminate()
-                self._theme_listener.wait(1000)
-        finally:
-            if self.tray is not None:
-                self.tray.hide()
-            QApplication.quit()
+        if self.tray is not None:
+            self.tray.hide()
+        self._finish_quit()
+
+    def _finish_quit(self) -> None:
+        # 取消请求只发一次，等待期间继续处理完成信号，避免销毁运行中的 QThread。
+        if self.poller.isRunning() or running_workers(self):
+            QTimer.singleShot(150, self._finish_quit)
+            return
+        self._quitting = True
+        QApplication.quit()

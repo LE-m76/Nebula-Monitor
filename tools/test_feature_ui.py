@@ -11,11 +11,11 @@ os.environ['QT_QPA_FONTDIR'] = os.path.join(os.environ.get('WINDIR',r'C:\Windows
 scratch = tempfile.TemporaryDirectory(prefix='nebula-ui-')
 os.environ['APPDATA'] = scratch.name
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from PySide6.QtCore import Qt, QPoint, QTimer
+from PySide6.QtCore import Qt, QPoint, QTimer, QEvent, QObject
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QWidget
 from qfluentwidgets import setTheme,Theme
-from ui.main_window import MainWindow,PAGES
+from ui.main_window import MainWindow, PAGES, running_workers
 from ui.feature_base import FeaturePage
 from ui.feature_base import DetailCard
 from ui.update_dialog import UpdateDialog
@@ -31,6 +31,19 @@ def report_exception(kind, value, traceback):
 sys.excepthook = report_exception
 app = QApplication([])
 app.setQuitOnLastWindowClosed(False)
+
+
+class WindowTracker(QObject):
+    """短暂出现的顶层控件会在布局完成前消失，事后查看 topLevelWidgets 会漏检。"""
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Show and isinstance(obj, QWidget) and obj.isWindow():
+            if not isinstance(obj, MainWindow):
+                errors.append(f"unexpected window: {type(obj).__name__} {obj.windowTitle()}")
+        return False
+
+
+tracker = WindowTracker()
+app.installEventFilter(tracker)
 win = MainWindow()
 win.setMicaEffectEnabled(False)
 win.poller.stop(); win.poller.wait(3000)
@@ -74,9 +87,12 @@ def check_converter_layout(width, stacked):
     assert hub.viewport().rect().contains(run_button.rect().translated(position))
 
 
-with patch('ui.device_page.bluetooth_devices',return_value=[dict(name='测试蓝牙耳机',address='AA:BB:CC:DD:EE:FF',battery=72,connected=True)]):
+with patch('core.windows_tools.bluetooth_devices',return_value=[dict(name='测试蓝牙耳机',address='AA:BB:CC:DD:EE:FF',battery=72,connected=True)]):
     check_converter_layout(1240, stacked=False)
     check_converter_layout(960, stacked=True)
+    converter = win.page("tools").current_panel
+    QTest.mouseClick(converter.fmt_seg.widget("PNG"), Qt.LeftButton)
+    assert converter._fmt == "PNG"
     for mode,theme in [('light',Theme.LIGHT),('dark',Theme.DARK)]:
         setTheme(theme)
         for width in (1000,1240):
@@ -94,11 +110,31 @@ with patch('ui.device_page.bluetooth_devices',return_value=[dict(name='测试蓝
                 hub.open_tool(key)
                 settle()
                 win.grab().save(str(output/f'tool_{i}_{mode}_{width}.png'))
+            if mode == "light" and width == 1000:
+                app.removeEventFilter(tracker)
+                assert not errors, errors
+    hub.open_tool("image")
+    QTest.mouseClick(hub.current_panel.rot_seg.widget("cw"), Qt.LeftButton)
+    assert hub.current_panel._rotation == -90
+    hub.open_tool("hash")
+    QTest.mouseClick(hub.current_panel.seg.widget("md5"), Qt.LeftButton)
+    assert hub.current_panel._algo == "md5"
     win.goto('overview'); settle()
     overview = win.page('overview')
     QTest.mouseClick(overview.k_net.value,Qt.LeftButton)
     settle()
     assert win.stackedWidget.currentWidget().objectName()=='network','network card route failed'
+    # 在其他页面收集曲线，概览只在重新显示时渲染一次最新快照。
+    from core.sys_stats import CpuStats
+    with patch.object(overview, "_render", wraps=overview._render) as render:
+        for value in (12, 37):
+            overview.update_data({"cpu": CpuStats(percent=value, per_core=[value])})
+        assert overview.m_cpu.chart.last() == 37
+        render.assert_not_called()
+        win.goto("overview")
+        settle()
+        render.assert_called_once()
+        assert overview.m_cpu.gauge.value() == 37
     win.goto('overview'); settle()
     overview._routes[0].widget.setFocus()
     QTest.keyClick(overview.k_net,Qt.Key_Return)
@@ -110,6 +146,16 @@ with patch('ui.device_page.bluetooth_devices',return_value=[dict(name='测试蓝
     win.toggle_floating()
     assert win.floating_btn.text() == "性能浮窗"
     network = win.page('network')
+    assert set(network.sections) == {"monitor"}
+    with patch("ui.network_page.connections", return_value=[
+            ["demo.exe", "12345", "TCP", "127.0.0.1:1234", "", "LISTEN"]]):
+        QTest.mouseClick(network.tabs.widget("links"), Qt.LeftButton)
+        settle(.35)
+        network._goto_process(0, 0)
+        settle()
+        assert win.page("process").search.text() == "12345"
+    win.goto("network")
+    settle(.35)
     QTest.mouseClick(network.tabs.widget("tools"), Qt.LeftButton)
     settle(.35)
     assert network.tabs.currentRouteKey() == "tools"
@@ -126,17 +172,33 @@ with patch('ui.device_page.bluetooth_devices',return_value=[dict(name='测试蓝
         assert detail.call_args.args[0]["battery"] == 72
     win.goto("settings")
     settle(.4)
+    with patch("core.updates.check_release", side_effect=RuntimeError("测试离线提示")):
+        offline = UpdateDialog(win)
+        offline.open()
+        deadline = time.monotonic() + 6
+        while (not offline.details or offline.worker) and time.monotonic() < deadline:
+            settle(.1)
+        assert offline.release_button.isVisible() and not offline.yesButton.isEnabled()
+        assert offline.cancelButton.isEnabled()
+        offline.done(0)
+        offline.deleteLater()
+        app.sendPostedEvents(None, QEvent.DeferredDelete)
     with patch("core.updates.check_release", return_value=dict(
             tag="v3.0.0", body="示例更新说明", url="https://github.com/LE-m76/Nebula-Monitor/releases/tag/v3.0.0",
             new=True, asset={"verified": True})):
+        deadline = time.monotonic() + 10
         def inspect_update():
             dialog = win.findChild(UpdateDialog)
+            if (not dialog or not dialog.details or dialog.worker) and time.monotonic() < deadline:
+                QTimer.singleShot(50, inspect_update)
+                return
             try:
                 assert dialog.details["tag"] == "v3.0.0"
                 assert win.stackedWidget.currentWidget().objectName() == "settings"
                 win.grab().save(str(output / "settings-update.png"))
             finally:
-                dialog.done(0)
+                if dialog:
+                    dialog.done(0)
         QTimer.singleShot(350, inspect_update)
         win.page("settings").show_update_dialog()
     win.goto('tools')
@@ -177,7 +239,13 @@ with patch('ui.device_page.bluetooth_devices',return_value=[dict(name='测试蓝
             break
         settle(.1)
     assert not errors,errors
-    hub.shutdown()
     win._quit()
-    settle(.2)
-print('FEATURE UI OK: initial geometry, converter reflow and scrolling, 11 pages, 12 tool panels, navigation and alerts')
+    deadline = time.monotonic() + 12
+    while not win._quitting and time.monotonic() < deadline:
+        settle(.1)
+    assert win._quitting, [(type(w).__name__, getattr(w, "_fn", None)) for w in running_workers(win)]
+    assert not errors, errors
+    tool_count = len(hub.tools)
+    win.deleteLater()
+    app.sendPostedEvents(None, QEvent.DeferredDelete)
+print(f'FEATURE UI OK: initial geometry, no transient windows, {len(PAGES)} pages, {tool_count} tool panels, navigation and alerts')

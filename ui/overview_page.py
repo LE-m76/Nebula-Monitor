@@ -288,6 +288,8 @@ class OverviewPage(BasePage):
         self._history = 60
         self._sys_drive = os.environ.get("SYSTEMDRIVE", "C:").upper()
         self._cpu_peak = 0.0
+        self.latest_sample = None
+        self._pending_render = False
         self._disk_rows: dict[str, _DiskRow] = {}
         self._disk_keys: tuple = ()
         self._static_done = False
@@ -305,8 +307,8 @@ class OverviewPage(BasePage):
             (self.k_mem,'clean','内存清理'),(self.m_mem,'clean','内存清理'),
             (self.k_disk,'storage','空间分析'),(self.d_card,'storage','空间分析'),
             (self.disk_chart,'storage','空间分析'),(self.k_gpu,'history','性能历史'),
-            (self.m_gpu,'history','性能历史'))]
-        for text,target in (('网络详情','network'),('蓝牙设备','devices'),('历史记录','history')):
+            (self.m_gpu,'history','性能历史'),(self.sys_card,'hardware','硬件信息'))]
+        for text,target in (('网络详情','network'),('蓝牙设备','devices'),('电池管理','battery'),('历史记录','history')):
             button = PushButton(text)
             button.clicked.connect(lambda checked=False,t=target:self.window().goto(t))
             self.actions.addWidget(button)
@@ -371,7 +373,9 @@ class OverviewPage(BasePage):
         left = QVBoxLayout()
         left.setSpacing(12)
         left.addWidget(self.d_card)
-        left.addWidget(self._build_sysinfo(), 1)
+        self.sys_card = self._build_sysinfo()
+        self.sys_card.set_hint("点击查看硬件信息")
+        left.addWidget(self.sys_card, 1)
         row.addLayout(left, 1)
 
         self.io_card = Card("网络与磁盘 I/O", icon=FIF.SYNC)
@@ -451,6 +455,38 @@ class OverviewPage(BasePage):
             m.chart_caption.setText(cap)
 
     def update_data(self, data: dict) -> None:
+        """曲线保持连续，隐藏时只记采样，回到本页再绘制最新一帧。"""
+        self.latest_sample = data
+        cpu, mem, gpu, io = (data.get(k) for k in ("cpu", "mem", "gpu", "io"))
+        if cpu is not None:
+            self._cpu_peak = max(self._cpu_peak, float(cpu.percent))
+            self.k_cpu.spark.push_values(cpu.percent)
+            self.m_cpu.chart.push_values(cpu.percent)
+            if cpu.per_core:
+                self.cores.set_values(cpu.per_core)
+        if mem is not None:
+            self.k_mem.spark.push_values(mem.percent)
+            self.m_mem.chart.push_values(mem.percent)
+        if gpu is not None and gpu.available and gpu.utilization is not None:
+            self.k_gpu.spark.push_values(gpu.utilization)
+            self.m_gpu.chart.push_values(gpu.utilization, gpu.mem_percent)
+        if io is not None:
+            self.net_chart.push_values(io.net_down_bps, io.net_up_bps)
+            self.k_net.spark.push_values(io.net_down_bps, io.net_up_bps)
+            self.disk_chart.push_values(io.disk_read_bps, io.disk_write_bps)
+            # 磁盘迷你图以 100 MB/s 为满量程
+            self.k_disk.spark.push_values(min(100.0, (io.disk_read_bps + io.disk_write_bps) / 1024**2))
+        self._pending_render = not self.isVisible()
+        if not self._pending_render:
+            self._render(data)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if self._pending_render:
+            self._pending_render = False
+            self._render(self.latest_sample)
+
+    def _render(self, data: dict) -> None:
         cpu = data.get("cpu")
         mem = data.get("mem")
         gpu = data.get("gpu")
@@ -463,7 +499,7 @@ class OverviewPage(BasePage):
         if mem is not None:
             self._update_mem(mem)
         self._update_gpu(gpu)
-        self._update_disks(disks, io)
+        self._update_disks(disks)
         if io is not None:
             self._update_io(io)
         self._update_sys(sysinfo, cpu, gpu, mem)
@@ -471,7 +507,6 @@ class OverviewPage(BasePage):
     # ---------------- 分项
     def _update_cpu(self, cpu) -> None:
         pct = float(cpu.percent)
-        self._cpu_peak = max(self._cpu_peak, pct)
         lvl = status_spec(pct)
         color = "CHART_CPU" if lvl == "GREEN" else lvl
 
@@ -480,7 +515,6 @@ class OverviewPage(BasePage):
         k.pill.set_percent(pct)
         freq = f"{cpu.freq_mhz / 1000:.2f} GHz" if cpu.freq_mhz else ""
         k.sub.setText("　·　".join(x for x in (f"{cpu.logical} 线程", freq) if x))
-        k.spark.push_values(pct)
 
         m = self.m_cpu
         m.pill.set_percent(pct)
@@ -490,14 +524,12 @@ class OverviewPage(BasePage):
         m.info.set("频率", freq or "—")
         m.info.set("核心", f"{cpu.cores} 核 {cpu.logical} 线程")
         m.info.set("温度", f"{cpu.temp_c:.0f} °C" if cpu.temp_c else "—")
-        m.chart.push_values(pct)
-        hist = list(m.chart._series[0].data)  # noqa: SLF001
+        hist = m.chart._series[0].data  # noqa: SLF001
         avg = sum(hist) / len(hist) if hist else pct
         m.info.set("平均", f"{avg:.0f}%")
         m.info.set("峰值", f"{self._cpu_peak:.0f}%")
 
         if cpu.per_core:
-            self.cores.set_values(cpu.per_core)
             n = len(cpu.per_core)
             txt = f"{n} 个逻辑处理器"
             if self.core_count.text() != txt:
@@ -510,7 +542,6 @@ class OverviewPage(BasePage):
         k.value.set_value(f"{pct:.0f}")
         k.pill.set_percent(pct)
         k.sub.setText(f"{_gb(mem.used_bytes)} / {_gb(mem.total_bytes)} GB")
-        k.spark.push_values(pct)
 
         m = self.m_mem
         m.pill.set_percent(pct)
@@ -522,7 +553,6 @@ class OverviewPage(BasePage):
         m.info.set("总量", sys_stats.fmt_bytes(mem.total_bytes))
         if getattr(mem, "commit_total_bytes", 0):
             m.info.set("已提交", f"{_gb(mem.commit_used_bytes)}/{_gb(mem.commit_total_bytes)} GB")
-        m.chart.push_values(pct)
 
     def _update_gpu(self, gpu) -> None:
         k, m = self.k_gpu, self.m_gpu
@@ -552,7 +582,6 @@ class OverviewPage(BasePage):
             k.sub.setText(f"显存 {_gb(gpu.mem_used_bytes)} / {_gb(gpu.mem_total_bytes)} GB")
         else:
             k.sub.setText(_short_gpu(gpu.name))
-        k.spark.push_values(util)
 
         m.pill.set_percent(util)
         m.model.setText(gpu.name)
@@ -564,9 +593,8 @@ class OverviewPage(BasePage):
         m.info.set("显存占用", f"{gpu.mem_percent:.0f}%" if gpu.mem_percent is not None else "—")
         m.info.set("温度", f"{gpu.temp_c:.0f} °C" if gpu.temp_c is not None else "—")
         m.info.set("驱动", gpu.driver_version or "—")
-        m.chart.push_values(util, gpu.mem_percent)
 
-    def _update_disks(self, disks, io) -> None:
+    def _update_disks(self, disks) -> None:
         keys = tuple(d.mount for d in disks)
         if keys != self._disk_keys:
             self._disk_keys = keys
@@ -597,25 +625,18 @@ class OverviewPage(BasePage):
             k.value.set_value(f"{sysd.percent:.0f}")
             k.pill.set_percent(sysd.percent)
             k.sub.setText(f"可用 {sys_stats.fmt_bytes(sysd.free_bytes)}")
-        if io is not None:
-            # 迷你图展示磁盘活动强度（读写合计，相对 100 MB/s 归一）
-            act = (io.disk_read_bps + io.disk_write_bps) / (100 * 1024 * 1024) * 100
-            k.spark.push_values(min(100.0, act))
 
     def _update_io(self, io) -> None:
         self.s_down.set_rate(io.net_down_bps)
         self.s_up.set_rate(io.net_up_bps)
         self.s_read.set_rate(io.disk_read_bps)
         self.s_write.set_rate(io.disk_write_bps)
-        self.net_chart.push_values(io.net_down_bps, io.net_up_bps)
-        self.disk_chart.push_values(io.disk_read_bps, io.disk_write_bps)
 
         k = self.k_net
         k.value.set_value(*_rate_parts(io.net_down_bps))
         k.sub.setText(f"上传 {_rate_short(io.net_up_bps)}")
         busy = io.net_down_bps + io.net_up_bps > 1024 * 1024
         k.pill.set_state("活跃" if busy else "空闲", "blue" if busy else "gray")
-        k.spark.push_values(io.net_down_bps, io.net_up_bps)
 
     def _update_sys(self, info, cpu, gpu, mem) -> None:
         if info is not None:
