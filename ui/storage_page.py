@@ -19,6 +19,7 @@ import psutil
 from PySide6.QtCore import Qt, QTimer, QUrl, QRectF, QPoint, QSize, Signal, QEvent, QStandardPaths
 from PySide6.QtGui import (
     QDesktopServices, QPainter, QColor, QFont, QFontMetrics, QPen, QPixmap, QPainterPath,
+    QKeySequence, QShortcut,
 )
 from PySide6.QtWidgets import (
     QApplication, QFileDialog, QGridLayout, QHBoxLayout, QSizePolicy, QToolTip,
@@ -28,7 +29,7 @@ from qfluentwidgets import (
     Action, BodyLabel, BreadcrumbBar, CaptionLabel, CardWidget, FluentIcon as FIF,
     IndeterminateProgressBar, IndeterminateProgressRing, ProgressBar, PushButton,
     PrimaryPushButton, RoundMenu, StrongBodyLabel, SubtitleLabel, ToolTipFilter,
-    TransparentToolButton, isDarkTheme, qconfig,
+    SearchLineEdit, TransparentToolButton, isDarkTheme, qconfig,
 )
 
 from core.space_scan import ScanState, graft, scan
@@ -554,7 +555,7 @@ class SizeList(QWidget):
 class StoragePage(FeaturePage):
     def __init__(self, parent=None):
         super().__init__("storage", "空间分析",
-                         "只读扫描磁盘或文件夹，逐级找出占空间的目录与大文件；不会删除任何内容", parent)
+                         "只读扫描磁盘或文件夹，定位占用空间的目录和大文件", parent)
         self.status.hide()
         self.choose_btn = PushButton(FIF.FOLDER_ADD, "选择文件夹")
         self.choose_btn.clicked.connect(self.choose)
@@ -693,32 +694,27 @@ class StoragePage(FeaturePage):
         nav.body.addLayout(row)
 
         summary = QHBoxLayout()
-        summary.setSpacing(28)
+        summary.setSpacing(16)
         size_col = QVBoxLayout()
         size_col.setSpacing(0)
         cap = CaptionLabel("当前位置占用")
         cap.setTextColor(QColor("#5B6779"), QColor("#AAB4C3"))
         size_col.addWidget(cap)
         self.sum_size = ValueLabel("—", "", 30)
-        self.sum_size.setMinimumWidth(150)
+        self.sum_size.setMinimumWidth(112)
         size_col.addWidget(self.sum_size)
         summary.addLayout(size_col)
         self.sum_files, self.sum_dirs = StatTile("文件"), StatTile("文件夹")
         self.sum_share = StatTile("占扫描范围")
         for t in (self.sum_files, self.sum_dirs, self.sum_share):
-            t.setMinimumWidth(96)
-            summary.addWidget(t, 0, Qt.AlignBottom)
-        summary.addStretch(1)
-        info = QVBoxLayout()
-        info.setSpacing(4)
+            t.setMinimumWidth(78)
+            summary.addWidget(t, 1, Qt.AlignBottom)
         self.partial_pill = StatusPill("部分结果", "amber")
         self.partial_pill.setToolTip("扫描被停止，显示的是已扫描部分")
-        info.addWidget(self.partial_pill, 0, Qt.AlignRight)
-        self.sum_meta = CaptionLabel("")
+        summary.addWidget(self.partial_pill, 0, Qt.AlignRight)
+        self.sum_meta = ElidedCaptionLabel("")
         self.sum_meta.setTextColor(QColor("#8F9BAD"), QColor("#7D8797"))
-        self.sum_meta.setAlignment(Qt.AlignRight)
-        info.addWidget(self.sum_meta)
-        summary.addLayout(info)
+        self.sum_meta.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         nav.body.addLayout(summary)
         v.addWidget(nav)
 
@@ -765,6 +761,16 @@ class StoragePage(FeaturePage):
         self.scan_placeholder.hide()
         v.addWidget(self.scan_placeholder)
 
+        self.search = SearchLineEdit()
+        self.search.setPlaceholderText("筛选子文件夹和大文件路径  Ctrl+F")
+        self.search.setAccessibleName("筛选扫描结果")
+        self.search.textChanged.connect(self._filter_results)
+        filters = QHBoxLayout()
+        self.search.setMinimumWidth(320)
+        filters.addWidget(self.search, 3)
+        filters.addWidget(self.sum_meta, 2)
+        v.addLayout(filters)
+        QShortcut(QKeySequence.Find, self.result_view).activated.connect(self._focus_search)
         self.folder_card = Card("文件夹", "按大小排序 · 点击进入 · 右键更多操作")
         self.folder_list = SizeList("folder")
         self.folder_list.activated.connect(self._folder_activated)
@@ -787,6 +793,10 @@ class StoragePage(FeaturePage):
         self.scan_view.setVisible(name == "scan")
         self.result_view.setVisible(name == "result")
         self.choose_btn.setVisible(name != "scan")
+        self.choose_btn.setEnabled(self._scan_job is None)
+        self.rescan_btn.setEnabled(self._scan_job is None)
+        self.search.setVisible(self._result is not None)
+        self.sum_meta.setVisible(self._result is not None)
         # 扫描条只在结果视图里存在，离开结果视图就收起
         if hasattr(self, "scan_inline"):
             self.scan_inline.setVisible(name == "result" and self._scan_job is not None)
@@ -800,7 +810,7 @@ class StoragePage(FeaturePage):
             if self._drives_loaded_at and time.monotonic() - self._drives_loaded_at > 20:
                 self._load_drives()
             self._add_resume_card()
-        self._set_animating(self._scan_job is not None)
+        self._set_animating(self._scan_job is not None and name != "start")
 
     _drives_loaded_at = 0.0
     _view_name = "start"
@@ -811,8 +821,13 @@ class StoragePage(FeaturePage):
             self._resume_card = PlaceCard("folder", "返回上次结果", "", None)
             self._resume_card.clicked.connect(lambda: self._show_view("result"))
         widgets = [w for w in self.place_grid.widgets() if w is not self._resume_card]
-        if self._result is not None:
+        if self._scan_job is not None:
+            self._resume_card.findChildren(ElidedStrongLabel)[0].setText("查看扫描进度")
+            self._resume_card.findChildren(ElidedCaptionLabel)[0].setText(self._scan_job["path"])
+            widgets.insert(0, self._resume_card)
+        elif self._result is not None:
             root = self._result.root
+            self._resume_card.findChildren(ElidedStrongLabel)[0].setText("返回上次结果")
             self._resume_card.findChildren(ElidedCaptionLabel)[0].setText(
                 f"{os.path.normpath(root.path)} · {fmt_size(root.size)}")
             widgets.insert(0, self._resume_card)
@@ -869,6 +884,8 @@ class StoragePage(FeaturePage):
 
     def start_scan(self, path: str, graft_node=None) -> None:
         if self._scan_job is not None:
+            self._show_view("result")
+            notify(self, "info", "已有扫描正在进行", "可先停止本次扫描，再选择其他位置。")
             return
         path = os.path.normpath(path)
         if os.path.splitdrive(path)[1] in ("", "\\") and not path.endswith("\\"):
@@ -918,7 +935,8 @@ class StoragePage(FeaturePage):
     def _set_animating(self, on: bool) -> None:
         on = on and self._scan_job is not None and self.isVisible()
         if on:
-            self.scan_ring.start()
+            if self.scan_view.isVisible():
+                self.scan_ring.start()
             if self.scan_busy.isVisible():
                 self.scan_busy.start()
             if self.scan_inline.isVisible():
@@ -967,10 +985,10 @@ class StoragePage(FeaturePage):
         if node is not None:
             if result.cancelled:
                 notify(self, "info", "已停止展开", "保留原有结果")
-                self._show_view("result")
+                self._show_view(self._view_name)
                 return
             graft(node, result)
-            self._show_view("result")
+            self._show_view(self._view_name)
             # 不强行把用户拽回被展开的文件夹：停在原处只刷新列表
             if self._current is None:
                 self.navigate(node)
@@ -980,12 +998,9 @@ class StoragePage(FeaturePage):
         self._result = result
         self._result_time = datetime.now().strftime("%H:%M")
         self._history.clear()
-        self._current = None
-        if self._view_name == "start":
-            self._add_resume_card()   # 用户主动离开了扫描，不抢回视图
-        else:
-            self._show_view("result")
-            self.navigate(result.root, push=False)
+        # 留在磁盘列表时也要同步当前目录，否则「返回上次结果」会展示旧内容。
+        self._show_view(self._view_name)
+        self.navigate(result.root, push=False)
         if result.cancelled:
             notify(self, "warning", "扫描已停止", "显示的是已扫描的部分结果")
         else:
@@ -996,13 +1011,19 @@ class StoragePage(FeaturePage):
         self._scan_job = None
         self._set_animating(False)
         notify(self, "error", "无法扫描", msg, 4000)
-        self._show_view("result" if self._result is not None else "start")
+        self._show_view(self._view_name if self._result is not None else "start")
 
     # ------------------------------------------------------------ 导航
     def navigate(self, node, push: bool = True) -> None:
         if push and self._current is not None and node is not self._current:
             self._history.append(self._current)
             del self._history[:-50]
+        if node is not self._current:
+            self.search.blockSignals(True)
+            self.search.clear()
+            self.search.blockSignals(False)
+            if self._view_name == "result":
+                self.verticalScrollBar().setValue(0)
         self._current = node
         self._render()
 
@@ -1084,11 +1105,26 @@ class StoragePage(FeaturePage):
         if result.skipped:
             meta.append(f"{result.skipped:,} 项无法读取")
         self.sum_meta.setText(" · ".join(meta))
+        self._filter_results()
+
+    def _focus_search(self):
+        if self.search.isVisible():
+            self.search.setFocus()
+            self.search.selectAll()
+            self.ensureWidgetVisible(self.search)
+
+    def _filter_results(self):
+        node = self._current
+        if node is None:
+            return
+        query = self.search.text().strip().casefold()
 
         # 文件夹列表
         base = max(1, node.size)
         rows = []
         children = node.sorted_children()
+        if query:
+            children = [child for child in children if query in child.name.casefold()]
         for child in children[:LIST_LIMIT]:
             parts = [f"{child.files:,} 个文件"]
             if child.dirs:
@@ -1107,7 +1143,7 @@ class StoragePage(FeaturePage):
             rows.append(dict(icon=FIF.MORE, color="TEXT_FAINT", title=f"其余 {len(rest):,} 个文件夹",
                              sub="较小的文件夹已合并显示", size=rs, pct=rs * 100 / base,
                              clickable=False, muted=True, bar="TEXT_FAINT"))
-        if node.own_files:
+        if node.own_files and not query:
             label = "此文件夹中的文件" if node.complete else "此文件夹中的文件及更深层内容"
             rows.append(dict(icon=FIF.DOCUMENT, color="TEXT_FAINT", title=label,
                              sub=f"{node.own_files:,} 个文件", size=node.own_size,
@@ -1115,14 +1151,18 @@ class StoragePage(FeaturePage):
                              bar="TEXT_FAINT"))
         rows.sort(key=lambda r: r["size"], reverse=True)
         empty = "无法访问此文件夹" if node.error else "此文件夹是空的"
+        if query:
+            empty = "没有匹配的子文件夹"
         self.folder_list.set_rows(rows, empty)
         self.folder_card.set_hint(f"{len(children):,} 个子文件夹 · 按大小排序 · 点击进入 · 右键更多操作"
                                   if children else "")
 
-        files = node.find_top()[:FILE_LIMIT]
+        files = node.find_top()
+        if query:
+            files = [entry for entry in files if query in entry[1].casefold()]
         frows = []
         here = node.path
-        for size, path, mtime in files:
+        for size, path, mtime in files[:FILE_LIMIT]:
             icon, color = file_icon(path)
             stamp = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M") if mtime else ""
             try:
@@ -1133,7 +1173,7 @@ class StoragePage(FeaturePage):
             frows.append(dict(icon=icon, color=color, title=os.path.basename(path),
                               sub=where, size=size, meta=stamp, path=path,
                               kind="file", tip=f"{path}\n{fmt_size(size)} · 修改于 {stamp}"))
-        self.file_list.set_rows(frows, "此位置没有文件")
+        self.file_list.set_rows(frows, "大文件列表中没有匹配项" if query else "大文件列表中没有此位置的文件")
         self.file_card.set_hint(f"前 {len(frows)} 个 · 点击在资源管理器中定位 · 右键复制路径" if frows else "")
 
     # ------------------------------------------------------------ 右键菜单
@@ -1148,11 +1188,12 @@ class StoragePage(FeaturePage):
         menu.addAction(Action(FIF.VIEW, "打开所在位置", triggered=lambda: open_location_select(path)))
         menu.addAction(Action(FIF.COPY, "复制路径", triggered=lambda: copy_path(self, path)))
         menu.exec(pos)
+        menu.deleteLater()
 
     # ------------------------------------------------------------ 生命周期
     def showEvent(self, e) -> None:
         super().showEvent(e)
-        self._set_animating(True)
+        self._set_animating(self._view_name != "start")
 
     def hideEvent(self, e) -> None:
         self._set_animating(False)

@@ -1,7 +1,7 @@
 """页面骨架与通用部件（基于 PySide6-Fluent-Widgets）。
 
 所有页面都继承 ``BasePage``：统一的标题区、滚动容器、内容边距与卡片样式，
-让六个页面的布局节奏保持一致。耗时任务统一用 ``TaskWorker`` 放到后台线程，
+耗时任务统一用 ``TaskWorker`` 放到后台线程，
 结果用 ``notify`` 以 Fluent InfoBar 的形式反馈。
 """
 from __future__ import annotations
@@ -9,9 +9,9 @@ from __future__ import annotations
 from typing import Any, Callable
 
 from PySide6.QtCore import Qt, QThread, Signal, QRectF, QSize
-from PySide6.QtGui import QPainter, QColor, QFont
+from PySide6.QtGui import QPainter, QColor, QFont, QPen
 from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QFrame, QSizePolicy, QGridLayout,
+    QWidget, QBoxLayout, QVBoxLayout, QHBoxLayout, QFrame, QSizePolicy, QGridLayout,
 )
 from qfluentwidgets import (
     ScrollArea, TitleLabel, CaptionLabel, StrongBodyLabel, BodyLabel,
@@ -19,6 +19,7 @@ from qfluentwidgets import (
 )
 
 from ui import theme
+from core.config import get_settings
 
 
 # ---------------------------------------------------------------- 后台任务
@@ -102,18 +103,18 @@ class BasePage(ScrollArea):
         root.setContentsMargins(32, 22, 32, 28)
         root.setSpacing(16)
 
-        head = QHBoxLayout()
+        head = self._page_header = QBoxLayout(QBoxLayout.LeftToRight)
         head.setSpacing(10)
         titles = QVBoxLayout()
         titles.setSpacing(2)
         self.title_label = TitleLabel(title)
         titles.addWidget(self.title_label)
         self.subtitle_label = CaptionLabel(subtitle)
-        self.subtitle_label.setTextColor(QColor("#6B7280"), QColor("#9AA3B2"))
+        self.subtitle_label.setTextColor(QColor("#52657D"), QColor("#B7C6DA"))
+        self.subtitle_label.setWordWrap(True)
         if subtitle:
             titles.addWidget(self.subtitle_label)
-        head.addLayout(titles)
-        head.addStretch(1)
+        head.addLayout(titles, 1)
         self.actions = QHBoxLayout()
         self.actions.setSpacing(8)
         head.addLayout(self.actions)
@@ -123,6 +124,32 @@ class BasePage(ScrollArea):
         self.vbox.setSpacing(16)
         root.addLayout(self.vbox)
         root.addStretch(1)
+        self.apply_page_layout()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.apply_page_layout()
+
+    def apply_page_layout(self):
+        if not hasattr(self, "_page_header"):
+            return
+        width = self.viewport().width()
+        compact = get_settings().compact
+        side = 16 if compact or width < 800 else 24 if width < 1120 else 32
+        top, gap = (12, 10) if compact else (22, 16)
+        root = self.view.layout()
+        if root.getContentsMargins() != (side, top, side, 28):
+            root.setContentsMargins(side, top, side, 28)
+        if root.spacing() != gap:
+            root.setSpacing(gap)
+            self.vbox.setSpacing(gap)
+        max_actions = width - side * 2 - max(240, self.title_label.sizeHint().width()) - 16
+        wrap = self.actions.minimumSize().width() > max_actions
+        direction = QBoxLayout.TopToBottom if wrap else QBoxLayout.LeftToRight
+        if self._page_header.direction() != direction:
+            self._page_header.setDirection(direction)
+            self._page_header.setStretch(0, 0 if wrap else 1)
+        self.view.update()
 
     def enableTransparentBackground(self) -> None:  # noqa: N802 (Qt 风格)
         self.setStyleSheet("QScrollArea{background: transparent; border: none;}")
@@ -130,7 +157,23 @@ class BasePage(ScrollArea):
 
 
 # ---------------------------------------------------------------- 卡片
-class Card(SimpleCardWidget):
+class SurfaceCard(SimpleCardWidget):
+    """统一不透明底色，键盘焦点和可点击区域随强调色变化。"""
+
+    def paintEvent(self, event):
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.Antialiasing)
+            interactive = self.focusPolicy() != Qt.NoFocus
+            focused = interactive and self.hasFocus()
+            hovered = interactive and self.underMouse()
+            edge = theme.accent() if focused else theme.BORDER_STRONG if hovered else theme.BORDER
+            painter.setPen(QPen(QColor(edge), 2 if focused else 1))
+            painter.setBrush(QColor(theme.CARD_ALT if hovered else theme.CARD))
+            r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+            painter.drawRoundedRect(r, theme.RADIUS_CARD, theme.RADIUS_CARD)
+
+
+class Card(SurfaceCard):
     """带标题行的卡片。``self.body`` 为内容布局，``self.head_right`` 放右侧部件。"""
 
     def __init__(self, title: str = "", hint: str = "", icon=None,
@@ -150,7 +193,7 @@ class Card(SimpleCardWidget):
         self.head.addWidget(self.title_label)
         # head 还没装到卡片上，提前显示无父控件的标签会创建独立窗口。
         self.hint_label = CaptionLabel(hint, self)
-        self.hint_label.setTextColor(QColor("#8F9BAD"), QColor("#7D8797"))
+        self.hint_label.setTextColor(QColor("#63758D"), QColor("#98A9C0"))
         self.head.addWidget(self.hint_label)
         self.hint_label.setVisible(bool(hint))
         self.head.addStretch(1)

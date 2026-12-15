@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import os
+import re
 import threading
 import time
 from datetime import datetime
 
 from PySide6.QtCore import Qt, QTimer, QRectF, QUrl, QSize
-from PySide6.QtGui import QColor, QFont, QImage, QPainter, QDesktopServices, QBrush
+from PySide6.QtGui import QKeySequence, QShortcut, QColor, QFont, QImage, QPainter, QDesktopServices, QBrush
 from PySide6.QtWidgets import (
     QWidget, QHBoxLayout, QVBoxLayout, QGridLayout, QStackedWidget, QSizePolicy,
     QAbstractItemView, QHeaderView, QTableWidgetItem, QTreeWidgetItem, QFileDialog,
@@ -84,7 +85,8 @@ class HashView(ToolView):
         self._algo = "sha256"
         self._value = ""
         self._cancel = threading.Event()
-        self._cache: dict = {}
+        self._pending = False
+        self._closing = False
 
         side = Card("选择文件", icon=FIF.DOCUMENT)
         self.drop = DropArea("file", hint="支持任意类型与大小的文件")
@@ -173,13 +175,17 @@ class HashView(ToolView):
         text = self.expected.text().strip()
         if not text:
             return ""
-        token = text.split()[0] if len(text.split()[0]) in self.LENGTHS else text
-        return "".join(ch for ch in token.lower() if ch in "0123456789abcdef")
+        # 兼容 sha256sum 文本里的文件名，拒绝静默删掉无效字符后匹配。
+        compact = "".join(text.split()).lower()
+        first = text.split()[0].lower()
+        if len(first) in self.LENGTHS and text[len(first):].startswith(("  ", " *")):
+            return first
+        return compact
 
     def _on_expected(self, _t="") -> None:
         exp = self._norm_expected()
         algo = self.LENGTHS.get(len(exp))
-        if exp and algo and algo != self._algo:
+        if algo and algo != self._algo and re.fullmatch(r"[0-9a-f]+", exp):
             self.seg.setCurrentItem(algo)
             self._set_algo(algo)
             return
@@ -193,12 +199,15 @@ class HashView(ToolView):
         elif not exp:
             self.pill.set_state("未比对", "gray")
             self.match_text.setText("在左侧粘贴预期校验值即可自动比对")
+        elif len(exp) != len(self._value) or not re.fullmatch(r"[0-9a-f]+", exp):
+            self.pill.set_state("格式有误", "amber")
+            self.match_text.setText(f"请输入 {len(self._value)} 位十六进制校验值")
         elif exp == self._value:
             self.pill.set_state("✓ 一致", "green")
             self.match_text.setText("文件完整，与预期校验值完全一致")
         else:
             self.pill.set_state("✗ 不一致", "red")
-            self.match_text.setText("文件可能已损坏或被篡改，请重新下载后再校验")
+            self.match_text.setText("校验值不同，请核对文件、算法和预期值")
         self._paint_value()
 
     def _paint_value(self, *_):
@@ -211,53 +220,67 @@ class HashView(ToolView):
         self.value_label.setStyleSheet(f"color: {theme.color(key)}; background: transparent;")
 
     def compute(self) -> None:
+        if self._tasks:
+            # 文件或算法变更时只保留最新一次请求。
+            self._pending = True
+            self._cancel.set()
+            return
+        self._value = ""
+        self._compare()
+        self.stack.setCurrentIndex(0)
         path = self.drop.path()
         if not path or not os.path.isfile(path):
-            notify(self, "warning", "请选择文件", "把文件拖到左侧，或点击选择文件")
-            return
-        if self.busy():
+            self.empty.show_state(FIF.FINGERPRINT, "请选择可读取的文件", "拖入文件或点击选择")
             return
         algo = self._algo
         try:
             st = os.stat(path)
         except OSError as exc:
-            notify(self, "error", "无法读取文件", str(exc))
+            self.empty.show_state(FIF.INFO, "无法读取文件", str(exc), "重试", self.compute)
             return
-        key = (os.path.normcase(path), algo, st.st_size, st.st_mtime_ns)
-        if key in self._cache:
-            self._show(path, algo, self._cache[key], 0.0, st.st_size, cached=True)
-            return
+        self.empty.show_state(None, "正在计算校验值…", os.path.basename(path), loading=True)
         self._cancel.clear()
         self.progress.setValue(0)
         self.progress.setVisible(st.st_size > 32 * 1024 * 1024)
         started = time.monotonic()
 
         def job(progress):
-            return file_tools.hash_file(path, algo, progress=lambda pct: progress(str(pct)),
-                                        cancel=self._cancel)
+            value = file_tools.hash_file(path, algo, progress=lambda pct: progress(str(pct)),
+                                         cancel=self._cancel)
+            end = os.stat(path)
+            if (end.st_size, end.st_mtime_ns, end.st_ino) != (st.st_size, st.st_mtime_ns, st.st_ino):
+                raise RuntimeError("计算期间文件已变更，请重试。")
+            return value
 
         def done(value):
-            self._cache[key] = value
-            self._show(path, algo, value, time.monotonic() - started, st.st_size)
+            if not self._cancel.is_set():
+                self._show(path, algo, value, time.monotonic() - started, st.st_size)
 
         def failed(msg):
             self.progress.hide()
-            if "已取消" not in msg:
-                notify(self, "error", "计算失败", msg)
-        self.run(job, done, self.run_btn, "计算中…", progress=lambda v: self.progress.setValue(int(v)),
-                 on_error=failed)
+            if not self._cancel.is_set():
+                self.empty.show_state(FIF.INFO, "计算失败", msg, "重试", self.compute)
 
-    def _show(self, path, algo, value, elapsed, size, cached=False) -> None:
+        def finished():
+            if self._pending and not self._closing:
+                self._pending = False
+                self.compute()
+
+        self.run(job, done, self.run_btn, "计算中…", progress=lambda v: self.progress.setValue(int(v)),
+                 on_error=failed, on_finished=finished)
+
+    def _show(self, path, algo, value, elapsed, size) -> None:
         self.progress.hide()
         self._value = value
         self.algo_label.setText(dict((k, t) for t, k in self.ALGOS)[algo])
         self.meta.set("文件", os.path.basename(path))
         self.meta.set("大小", fmt_size(size))
-        self.meta.set("用时", "已缓存" if cached else (f"{elapsed:.1f} 秒" if elapsed >= 0.1 else "< 0.1 秒"))
+        self.meta.set("用时", f"{elapsed:.1f} 秒" if elapsed >= 0.1 else "< 0.1 秒")
         self.stack.setCurrentIndex(1)
         self._compare()
 
     def shutdown(self) -> None:
+        self._closing = True
         self._cancel.set()
 
 
@@ -320,6 +343,8 @@ class RenameView(ToolView):
         self.drop.picked.connect(self.add_paths)
         self.stack.addWidget(self.drop)
         self.table = make_table(["原文件名", "新文件名"], 320)
+        self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        QShortcut(QKeySequence.Delete, self.table, self._remove_selected, context=Qt.WidgetShortcut)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.stack.addWidget(self.table)
         main.body.addWidget(self.stack)
@@ -375,6 +400,18 @@ class RenameView(ToolView):
         self.paths = []
         self.refresh()
 
+    def _remove_selected(self):
+        if self._tasks:
+            return
+        rows = {item.row() for item in self.table.selectionModel().selectedRows()}
+        if rows:
+            self.paths = [path for i, path in enumerate(self.paths) if i not in rows]
+            self.table.clearSelection()
+            self.refresh()
+
+    def can_release(self):
+        return not self.undo_plan and not self.paths
+
     def _options(self) -> dict:
         prefix = self.prefix.text().replace("{date}", datetime.now().strftime("%Y-%m-%d"))
         suffix = self.suffix.text().replace("{date}", datetime.now().strftime("%Y-%m-%d"))
@@ -400,11 +437,11 @@ class RenameView(ToolView):
         conflicts = sum(r["status"] in ("invalid", "duplicate", "exists") for r in self.rows)
         self.count_pill.set_state(f"{len(self.rows)} 个文件", "blue" if has else "gray")
         if not has:
-            self.summary.setText("添加文件后，右侧会实时显示新文件名")
+            self.summary.setText("添加文件后可预览新名称")
         elif conflicts:
             self.summary.setText(f"有 {conflicts} 个冲突（红色标记，悬停查看原因），请调整规则")
         else:
-            self.summary.setText(f"将修改 {changed} 个，{len(self.rows) - changed} 个保持不变")
+            self.summary.setText(f"将修改 {changed} 个，{len(self.rows) - changed} 个保持不变 · Delete 移出列表")
         self.apply_btn.setText(f"重命名 {changed} 个文件" if changed else "重命名")
         self.apply_btn.setEnabled(bool(changed) and not conflicts and not self.busy())
 
@@ -453,6 +490,9 @@ class RenameView(ToolView):
             self._execute(self.undo_plan, undo=True)
 
     def _execute(self, plan, undo: bool) -> None:
+        if self._tasks:
+            return
+        self.setEnabled(False)
         mapping = {os.path.normcase(a): b for a, b in plan}
 
         def done(count):
@@ -461,12 +501,15 @@ class RenameView(ToolView):
             self.undo_btn.setVisible(bool(self.undo_plan))
             notify(self, "success", "已撤销" if undo else "重命名完成",
                    f"{'已恢复' if undo else '已重命名'} {count} 个文件")
-            self.refresh()
 
         def failed(msg):
             notify(self, "error", "重命名失败", f"{msg}\n已尽量恢复原文件名")
+
+        def finished():
+            self.setEnabled(True)
             self.refresh()
-        self.run(lambda: file_tools.apply_rename(plan), done, self.apply_btn, "正在重命名…", on_error=failed)
+        self.run(lambda: file_tools.apply_rename(plan), done, self.apply_btn, "正在重命名…",
+                 on_error=failed, on_finished=finished)
 
 
 # ================================================================ 目录清单
@@ -486,7 +529,6 @@ class ListingView(ToolView):
         self.recursive.checkedChanged.connect(lambda _on: self.drop.path() and self.generate())
         side.body.addLayout(field("包含子文件夹", self.recursive))
         self.sizes = switch(False)
-        self.sizes.checkedChanged.connect(lambda _on: self._refresh_text())
         side.body.addLayout(field("导出时附带文件大小", self.sizes))
         side.body.addWidget(BodyLabel("文本样式"))
         self.style_seg = SegmentedWidget()
@@ -541,12 +583,20 @@ class ListingView(ToolView):
         self.save_btn.setEnabled(has)
 
     def generate(self) -> None:
+        if self._tasks:
+            return
+        self.data = None
+        self._sync_buttons()
+        self.note.clear()
+        self.tree.clear()
+        self.stack.setCurrentIndex(0)
         root = self.drop.path()
         if not root or not os.path.isdir(root):
-            notify(self, "warning", "请选择文件夹", "把文件夹拖到左侧，或点击选择")
+            self.pill.set_state("未生成", "gray")
+            self.state.show_state(FIF.FOLDER, "请选择可读取的文件夹", "拖入文件夹或点击选择")
             return
-        if self.busy():
-            return
+        self.drop.setEnabled(False)
+        self.recursive.setEnabled(False)
         self._cancel.clear()
         recursive = self.recursive.isChecked()
         self.stack.setCurrentIndex(0)
@@ -556,8 +606,11 @@ class ListingView(ToolView):
         def failed(msg):
             self.state.show_state(FIF.INFO, "读取失败", msg, "重试", self.generate)
             self.pill.set_state("失败", "red")
+        def finished():
+            self.drop.setEnabled(True)
+            self.recursive.setEnabled(True)
         self.run(lambda: file_tools.directory_tree(root, recursive, cancel=self._cancel), self._show,
-                 self.run_btn, "读取中…", on_error=failed)
+                 self.run_btn, "读取中…", on_error=failed, on_finished=finished)
 
     def _show(self, data) -> None:
         self.data = data
@@ -604,9 +657,6 @@ class ListingView(ToolView):
             return ""
         return file_tools.tree_text(self.data["tree"], self.style_seg.currentRouteKey() or "lines",
                                     self.sizes.isChecked())
-
-    def _refresh_text(self) -> None:
-        pass  # 文本在复制 / 导出时按当前选项生成
 
     def export(self) -> None:
         if self.data is None:
@@ -674,7 +724,7 @@ class OwnersView(ToolView):
             hh.setSectionResizeMode(col, QHeaderView.Fixed)
             self.table.setColumnWidth(col, w)
         self.table.horizontalHeaderItem(1).setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        self.table.cellDoubleClicked.connect(
+        self.table.cellActivated.connect(
             lambda r, _c: self._goto_process(self.table.item(r, 1).text()) if self.table.item(r, 1) else None)
         self.table.verticalHeader().setDefaultSectionSize(44)
         self.stack.addWidget(self.table)
@@ -686,12 +736,16 @@ class OwnersView(ToolView):
 
     def query(self) -> None:
         path = self.drop.path()
-        if not path or not os.path.isfile(path):
-            notify(self, "warning", "请选择文件", "把被占用的文件拖到左侧，或点击选择")
+        if self._tasks:
             return
-        if self.busy():
+        if not path or not os.path.isfile(path):
+            self.stack.setCurrentIndex(0)
+            self.pill.set_state("未查询", "gray")
+            self.state.show_state(FIF.DOCUMENT, "请选择可读取的文件", "原路径可能已失效，请重新选择")
             return
         from core import windows_tools
+        self.drop.setEnabled(False)
+        self.refresh_btn.setEnabled(False)
         self.stack.setCurrentIndex(0)
         self.state.show_state(None, "正在查询…", os.path.basename(path), loading=True)
         self.pill.set_state("查询中", "blue")
@@ -699,8 +753,11 @@ class OwnersView(ToolView):
         def failed(msg):
             self.pill.set_state("失败", "red")
             self.state.show_state(FIF.INFO, "查询失败", msg, "重试", self.query)
+        def finished():
+            self.drop.setEnabled(True)
+            self.refresh_btn.setEnabled(True)
         self.run(lambda: windows_tools.file_owners(path), self.show_rows, self.run_btn, "查询中…",
-                 on_error=failed)
+                 on_error=failed, on_finished=finished)
 
     def show_rows(self, rows) -> None:
         self.refresh_btn.setEnabled(True)
@@ -823,6 +880,8 @@ class ImageView(ToolView):
         self._rotation = 0
         self._pending = False
         self._preview_job = None
+        self._processing = False
+        self._completed_dir = ""
         self._debounce = QTimer(self)
         self._debounce.setSingleShot(True)
         self._debounce.setInterval(220)
@@ -869,6 +928,9 @@ class ImageView(ToolView):
             cell.addWidget(caption(label, wrap=False))
             cell.addWidget(s)
             grid.addLayout(cell, i // 2, i % 2)
+        reset_crop = TransparentPushButton(FIF.RETURN, "恢复完整范围")
+        reset_crop.clicked.connect(self._reset_crop)
+        grid.addWidget(reset_crop, 2, 0, 1, 2)
         self.crop_box.hide()
         side.body.addWidget(self.crop_box)
         side.body.addWidget(BodyLabel("文字水印"))
@@ -916,7 +978,7 @@ class ImageView(ToolView):
         self.result_label = ElidedBodyLabel("")
         rr.addWidget(self.result_label, 1)
         self.open_btn = PushButton(FIF.FOLDER, "打开输出文件夹")
-        self.open_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(self._target_dir())))
+        self.open_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(self._completed_dir)))
         rr.addWidget(self.open_btn)
         self.result_row.hide()
         main.body.addWidget(self.result_row)
@@ -950,10 +1012,10 @@ class ImageView(ToolView):
     def _load_dims(self) -> None:
         path = self._current()
         self.dims = None
+        self.canvas.set_image(None)
+        self.size_pill.hide()
+        self.info.setText("")
         if not path:
-            self.canvas.set_image(None)
-            self.size_pill.hide()
-            self.info.setText("")
             return
         from core.image_processing import image_size
         try:
@@ -976,6 +1038,7 @@ class ImageView(ToolView):
                 self.spins[key].blockSignals(True)
                 self.spins[key].setValue(v)
                 self.spins[key].blockSignals(False)
+            self._changed()
 
     def _crop_toggled(self, on) -> None:
         self.crop_box.setVisible(on)
@@ -1006,7 +1069,7 @@ class ImageView(ToolView):
     def _sync(self) -> None:
         n = len(self.paths)
         self.run_btn.setText(f"处理 {n} 张图片" if n > 1 else "处理图片")
-        self.run_btn.setEnabled(n > 0 and not self.busy())
+        self.run_btn.setEnabled(n > 0 and not self._processing)
         target = self._target_dir()
         self.out_label.setText(target or "与第一张图片相同的文件夹")
 
@@ -1018,14 +1081,17 @@ class ImageView(ToolView):
         path = self._current()
         if not path or not self.isVisible():
             return
-        if self._preview_job is not None and self._preview_job.isRunning():
+        if self._preview_job is not None:
             self._pending = True
             return
         from core.image_processing import preview
         opts = self._options()
         self.canvas.set_busy(True)
-        self._preview_job = self.run(lambda: preview(path, **opts), self._on_preview,
-                                     on_error=self._on_preview_error)
+        def current():
+            return self.isVisible() and path == self._current() and opts == self._options()
+        self._preview_job = self.run(lambda: preview(path, **opts),
+                                     lambda result: current() and self._on_preview(result),
+                                     on_error=lambda msg: current() and self._on_preview_error(msg))
         self._preview_job.finished.connect(self._preview_finished)
 
     def _preview_finished(self) -> None:
@@ -1062,8 +1128,11 @@ class ImageView(ToolView):
         from core.image_processing import process_images
         opts = self._options()
         paths = list(self.paths)
+        self._processing = True
+        self.result_row.hide()
 
         def done(rows):
+            self._completed_dir = dest
             ok = sum(r.startswith("完成") for r in rows)
             fail = [r for r in rows if not r.startswith("完成")]
             self.result_row.show()
@@ -1072,12 +1141,17 @@ class ImageView(ToolView):
                 notify(self, "warning", "部分图片处理失败", "\n".join(fail[:3]), duration=6000)
             else:
                 notify(self, "success", "处理完成", f"已输出 {ok} 张 PNG 图片")
+
+        def finished():
+            self._processing = False
             self._sync()
-        self.run(lambda: process_images(paths, dest, **opts), done, self.run_btn, "处理中…")
+        self.run(lambda: process_images(paths, dest, **opts), done, self.run_btn, "处理中…",
+                 on_finished=finished)
 
     # ---- 生命周期：离开时释放预览图
     def on_leave(self) -> None:
         self._debounce.stop()
+        self._pending = False
         self.canvas.set_image(None)
 
     def on_enter(self) -> None:

@@ -11,13 +11,13 @@ import os
 from typing import Callable
 
 from PySide6.QtCore import Qt, QTimer, QUrl, QRectF, QSize, QEvent, Signal
-from PySide6.QtGui import QColor, QDesktopServices, QPainter, QPen, QFont
+from PySide6.QtGui import QColor, QDesktopServices, QPainter, QPen, QFont, QKeySequence, QShortcut
 from PySide6.QtWidgets import QAbstractButton, QHBoxLayout, QLabel, QWidget
 from qfluentwidgets import (
     SettingCard, SettingCardGroup, ExpandGroupSettingCard, SwitchButton,
     IndicatorPosition, ComboBox, Slider, PushButton, HyperlinkButton,
     TransparentToolButton, ColorDialog, MessageBox, FluentIcon as FIF,
-    isDarkTheme, qconfig, setFont,
+    SearchLineEdit, isDarkTheme, qconfig, setFont,
 )
 
 from ui import theme
@@ -307,6 +307,7 @@ class SwitchGroupCard(ExpandGroupSettingCard):
     def __init__(self, icon, title: str, items: list[tuple[str, str, str, object]],
                  suffix: str = "", parent=None):
         super().__init__(icon, title, "已开启 0 / 0 项", parent)
+        self.search_text = " ".join([title, *(f"{name} {hint}" for _, name, hint, _ in items)])
         self._suffix = suffix
         self.switches: dict[str, SwitchButton] = {}
         for key, label, hint, ic in items:
@@ -385,6 +386,53 @@ class SettingsPage(BasePage):
         self._build_about()
 
         self.load_values()
+        self.search = SearchLineEdit()
+        self.search.setAccessibleName("搜索设置")
+        self.search.setPlaceholderText("搜索设置  Ctrl+F")
+        self.search.setMaximumWidth(280)
+        self.search.setMinimumWidth(225)
+        self.actions.addWidget(self.search)
+        self._expanded_before_search = {}
+        self.search.textChanged.connect(self._filter_settings)
+        self.search.installEventFilter(self)
+        QShortcut(QKeySequence.Find, self).activated.connect(self.focus_search)
+
+    def focus_search(self) -> None:
+        self.verticalScrollBar().setValue(0)
+        self.search.setFocus()
+        self.search.selectAll()
+
+    def _filter_settings(self, query: str) -> None:
+        terms = query.casefold().split()
+        if terms and not self._expanded_before_search:
+            self._expanded_before_search = {c: c.isExpand for c in (self.mem_card, self.disk_card)}
+        matched = 0
+        for group in self._groups:
+            count = 0
+            for card in group.findChildren(QWidget, options=Qt.FindDirectChildrenOnly):
+                if isinstance(card, _Card):
+                    title = card.titleLabel.property("full") or card.titleLabel.text()
+                    controls = " ".join(b.text() for b in card._right if isinstance(b, QAbstractButton))
+                    text = f"{title} {card._content} {controls}"
+                elif isinstance(card, SwitchGroupCard):
+                    text = card.search_text
+                else:
+                    continue
+                index = f"{group.titleLabel.text()} {text}".casefold()
+                show = all(term in index for term in terms)
+                card.setVisible(show)
+                if show and isinstance(card, SwitchGroupCard):
+                    card.setExpand(True if terms else self._expanded_before_search.get(card, card.isExpand))
+                count += int(show)
+            group.setVisible(count > 0)
+            group.cardLayout.invalidate()
+            group.adjustSize()
+            matched += count
+        if not terms:
+            self._expanded_before_search.clear()
+        hint = f"找到 {matched} 个设置项" if matched else "没有匹配的设置，请换个关键词"
+        self.subtitle_label.setText(hint if terms else "所有改动即时生效并自动保存")
+        self.verticalScrollBar().setValue(0)
 
     # ------------------------------------------------------------ 构建辅助
     def _group(self, title: str) -> SettingCardGroup:
@@ -397,6 +445,10 @@ class SettingsPage(BasePage):
         return g
 
     def eventFilter(self, obj, e) -> bool:  # noqa: N802
+        if (obj is getattr(self, "search", None) and e.type() == QEvent.KeyPress
+                and e.key() == Qt.Key_Escape and self.search.text()):
+            self.search.clear()
+            return True
         # 展开式卡片改变高度时 SettingCardGroup 会自行 resize，
         # 外层 QVBoxLayout 并不知情：在这里让它重新布局，避免与下一组重叠。
         if e.type() == QEvent.Resize and obj in getattr(self, "_groups", ()):
@@ -421,6 +473,8 @@ class SettingsPage(BasePage):
             [("跟随系统", "auto"), ("浅色", "light"), ("深色", "dark")], g)
         self.theme_card.changed.connect(lambda v: self._set("theme_mode", v))
         g.addSettingCard(self.theme_card)
+
+        self._switch(g, "compact", FIF.TILES, "紧凑布局", "缩小页面边距和组间距，显示更多内容")
 
         self.accent_card = AccentCard(g)
         self.accent_card.changed.connect(lambda c: self._set("accent", c))
@@ -458,7 +512,7 @@ class SettingsPage(BasePage):
         customize.clicked.connect(lambda: self.window().edit_floating_layout())
         g.addSettingCard(ButtonCard(FIF.LAYOUT, "性能浮窗", "选择显示指标、排列顺序和布局", customize, g))
         self._switch(g, "capture_hotkey", FIF.CLIPPING_TOOL, "全局截图翻译快捷键",
-                     "允许在其他应用中按 Ctrl+Alt+Q 框选翻译，确认选区后会向 MyMemory 发送识别文字")
+                     "按 Ctrl+Alt+Q 框选，确认后使用翻译页选中的引擎。本机引擎可离线翻译")
 
     def _update_history_hint(self) -> None:
         s = get_settings()
@@ -489,7 +543,7 @@ class SettingsPage(BasePage):
             self.alert_cards[field] = card
         self._switch(g, "bluetooth_alerts", FIF.BLUETOOTH, "蓝牙设备低电量提醒",
                      "每 5 分钟检查已连接设备，电量降至阈值时通知")
-        self.bt_threshold = SliderCard(FIF.LEAF, "设备电量阈值", "", 5, 50,
+        self.bt_threshold = SliderCard(FIF.LEAF, "蓝牙设备电量阈值", "", 5, 50,
                                        lambda v: f"{v}%", step=5, parent=g)
         self.bt_threshold.changed.connect(lambda v: self._set("bluetooth_threshold", v))
         g.addSettingCard(self.bt_threshold)

@@ -137,7 +137,11 @@ class _Overlay(QWidget):
         row = QHBoxLayout(self.bar)
         row.setContentsMargins(14, 8, 8, 8)
         row.setSpacing(10)
-        note = "确认后将识别出的文字发送给 MyMemory" if controller.translate else "仅在本机识别图片文字"
+        note = "仅在本机识别图片文字"
+        if controller.translate:
+            from core.config import get_settings
+            from core.translation import destination
+            note = destination(get_settings())
         row.addWidget(QLabel(note))
         self.cancel_btn = QPushButton("取消 (Esc)")
         self.confirm_btn = QPushButton("确认翻译" if controller.translate else "确认识别")

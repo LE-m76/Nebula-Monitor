@@ -152,14 +152,14 @@ class CoreGrid(QWidget):
             # 标题行：核心 N  ……  45 %
             top = rect.top() + 8
             lh = fm_l.height()
+            # 名称与数值共用同一条基线
+            base = round(top + lh / 2 + fm_v.capHeight() / 2)
             p.setFont(self._label_font)
             p.setPen(sub)
-            p.drawText(QRectF(rect.left() + pad, top, rect.width() / 2, lh),
-                       Qt.AlignLeft | Qt.AlignVCenter, f"核心 {i}")
+            p.drawText(QPointF(rect.left() + pad, base), f"核心 {i}")
             val = f"{cur:.0f}"
             wu = fm_u.horizontalAdvance("%")
             wv = fm_v.horizontalAdvance(val)
-            base = top + lh / 2 + fm_v.capHeight() / 2
             xr = rect.right() - pad
             p.setFont(self._unit_font)
             p.setPen(sub)
@@ -177,8 +177,9 @@ class CoreGrid(QWidget):
             n = len(hist)
             if n >= 2:
                 step = chart.width() / (self._cap - 1)
+                # 曲线距卡片底边留 5 px，0% 时不会被圆角裁掉；填充仍延伸到底边
                 pts = [QPointF(chart.right() - (n - 1 - k) * step,
-                               chart.bottom() - 2 - (chart.height() - 4) * v / 100.0)
+                               chart.bottom() - 5 - (chart.height() - 7) * v / 100.0)
                        for k, v in enumerate(hist)]
                 path = QPainterPath(pts[0])
                 for a, b in zip(pts, pts[1:]):

@@ -4,6 +4,10 @@ from __future__ import annotations
 import os
 import sys
 
+if __name__ == "__main__" and sys.argv[1:] == ["--offline-worker"]:
+    from core.offline_translation import run_worker
+    sys.exit(run_worker())
+
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QFont, QIcon
 from PySide6.QtNetwork import QLocalServer, QLocalSocket

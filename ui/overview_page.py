@@ -9,28 +9,29 @@
 """
 from __future__ import annotations
 
+import math
 import os
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QSizePolicy,
+    QApplication, QWidget, QBoxLayout, QVBoxLayout, QHBoxLayout, QGridLayout, QSizePolicy,
 )
 from qfluentwidgets import (
-    SimpleCardWidget, CaptionLabel, StrongBodyLabel, BodyLabel,
-    FluentIcon as FIF, IconWidget,
+    CaptionLabel, StrongBodyLabel, BodyLabel,
+    FluentIcon as FIF, IconWidget, PushButton,
 )
 
 from core import sys_stats
 from core.config import get_settings
-from ui.common import BasePage, Card, StatusPill
+from ui.common import BasePage, Card, StatusPill, SurfaceCard, notify
 from ui.widgets import (
     RadialGauge, HistoryChart, CoreGrid, MiniBar, ValueLabel, Dot,
     ElidedBodyLabel, ElidedCaptionLabel, num_font, status_spec,
 )
 
 _SUB = (QColor("#5B6779"), QColor("#AAB4C3"))
-_FAINT = (QColor("#8F9BAD"), QColor("#7D8797"))
+_FAINT = (QColor("#63758D"), QColor("#98A9C0"))
 
 
 # ---------------------------------------------------------------- 格式化
@@ -63,6 +64,48 @@ def _short_gpu(name: str) -> str:
     return text.strip() or name
 
 
+_VIRTUAL_GPU = ("virtual", "idd", "basic display", "basic render", "remote", "mirror",
+                "parsec", "displaylink", "虚拟")
+_GPU_NAME: list[str] = []          # 一次性缓存：[名称]；空串表示未找到
+
+
+def _display_adapter() -> str:
+    """从注册表读取显示适配器名称（约 1 ms，只读一次），跳过虚拟 / 远程显示驱动。"""
+    if _GPU_NAME:
+        return _GPU_NAME[0]
+    name = ""
+    try:
+        import winreg
+        key = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key) as root:
+            i = 0
+            while not name:
+                try:
+                    sub = winreg.EnumKey(root, i)
+                except OSError:
+                    break
+                i += 1
+                if not sub.isdigit():
+                    continue
+                try:
+                    with winreg.OpenKey(root, sub) as k:
+                        desc = str(winreg.QueryValueEx(k, "DriverDesc")[0]).strip()
+                except OSError:
+                    continue
+                if desc and not any(v in desc.casefold() for v in _VIRTUAL_GPU):
+                    name = desc
+    except Exception:  # noqa: BLE001
+        name = ""
+    _GPU_NAME.append(name)
+    return name
+
+
+def _clean_gpu(name: str) -> str:
+    for junk in ("(R)", "(TM)", "(tm)", "(r)"):
+        name = name.replace(junk, "")
+    return " ".join(name.split())
+
+
 def _caption(text: str, faint: bool = False) -> CaptionLabel:
     lab = CaptionLabel(text)
     lab.setTextColor(*(_FAINT if faint else _SUB))
@@ -79,6 +122,17 @@ def _num_body(text: str = "—") -> ElidedBodyLabel:
 
 
 # ---------------------------------------------------------------- 小部件
+class _PctChart(HistoryChart):
+    """百分比历史图：量程按 20% 一档自动放大（低负载时曲线不再贴底），上限 100%。
+
+    刻度永远是 20 的倍数，中线是 10 的倍数，三张详情图读数方式一致。
+    """
+
+    def _scale_max(self) -> float:
+        peak = max((max(s.data) for s in self._series if s.data), default=0.0)
+        return float(min(100, max(20, math.ceil(peak * 1.2 / 20) * 20)))
+
+
 class _InfoGrid(QWidget):
     """左标签 / 右数值的两列信息表。"""
 
@@ -118,7 +172,7 @@ class _Legend(QWidget):
             lay.addWidget(_caption(text))
 
 
-class _KpiCard(SimpleCardWidget):
+class _KpiCard(SurfaceCard):
     """顶部指标卡：标题 + 大数值 + 说明 + 迷你曲线。"""
 
     def __init__(self, title: str, color: str, icon, unit: str = "%",
@@ -192,12 +246,57 @@ class _MetricCard(Card):
             row.addWidget(_Legend(series))
         self.body.addLayout(row)
 
-        self.chart = HistoryChart(capacity=60, y_max=100.0, grid=True, axis_labels=True)
+        self.chart = _PctChart(capacity=60, y_max=None, grid=True, axis_labels=True)
         for label, c in series:
             self.chart.add_series(label, c)
         self.chart.setMinimumHeight(118)
         self.chart.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.body.addWidget(self.chart, 1)
+
+
+class _GpuStrip(SurfaceCard):
+    """无可读显卡数据时的紧凑显卡卡片：一行显示名称、类型与说明，不占用详情列。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(18, 12, 18, 12)
+        lay.setSpacing(10)
+        iw = IconWidget(FIF.GAME)
+        iw.setFixedSize(16, 16)
+        lay.addWidget(iw, 0, Qt.AlignVCenter)
+        title = StrongBodyLabel("显卡")
+        lay.addWidget(title, 0, Qt.AlignVCenter)
+        lay.addSpacing(6)
+        self.name = ElidedBodyLabel("—")
+        f = self.name.font()
+        f.setWeight(QFont.Weight.DemiBold)
+        self.name.setFont(f)
+        self.name.setMinimumWidth(80)
+        self.name.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+        lay.addWidget(self.name, 0, Qt.AlignVCenter)
+        self.pill = StatusPill("集成显卡", "gray")
+        lay.addWidget(self.pill, 0, Qt.AlignVCenter)
+        lay.addSpacing(16)
+        self.note = ElidedCaptionLabel("")
+        self.note.setTextColor(*_FAINT)
+        self.note.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.note.setMinimumWidth(40)
+        lay.addWidget(self.note, 1, Qt.AlignVCenter)
+
+    def set_gpu(self, name: str, note: str) -> None:
+        low = name.casefold()
+        if not name:
+            text, kind, tag = "未检测到显卡", "gray", "不可用"
+        elif "intel" in low or low.endswith("graphics"):
+            text, kind, tag = _clean_gpu(name), "blue", "集成显卡"
+        else:
+            text, kind, tag = _clean_gpu(name), "gray", "暂不支持读取"
+        self.name.setText(text)
+        # 名称完整显示（过长时才省略），胶囊紧跟其后
+        self.name.setMinimumWidth(min(360, self.name.fontMetrics().horizontalAdvance(text) + 4))
+        self.pill.set_state(tag, kind)
+        self.note.setText(note)
 
 
 class _DiskRow(QWidget):
@@ -293,25 +392,34 @@ class OverviewPage(BasePage):
         self._disk_rows: dict[str, _DiskRow] = {}
         self._disk_keys: tuple = ()
         self._static_done = False
+        self._gpu_mode: bool | None = None     # None 未定；True 显卡详情；False 紧凑显卡 + 磁盘 I/O
+        self._gpu_seen = False
 
         self._build_kpis()
         self._build_metrics()
         self._build_cores()
         self._build_bottom()
+        self._layout_key = None
+        self._reflow()
 
         from ui.navigation import RouteLink
-        from qfluentwidgets import PushButton
         self._routes = [RouteLink(w,target,label) for w,target,label in (
             (self.k_net,'network','网络详情'),(self.net_chart,'network','网络详情'),
             (self.k_cpu,'process','进程管理'),(self.m_cpu,'process','进程管理'),
             (self.k_mem,'clean','内存清理'),(self.m_mem,'clean','内存清理'),
             (self.k_disk,'storage','空间分析'),(self.d_card,'storage','空间分析'),
             (self.disk_chart,'storage','空间分析'),(self.k_gpu,'history','性能历史'),
-            (self.m_gpu,'history','性能历史'),(self.sys_card,'hardware','硬件信息'))]
-        for text,target in (('网络详情','network'),('蓝牙设备','devices'),('电池管理','battery'),('历史记录','history')):
-            button = PushButton(text)
-            button.clicked.connect(lambda checked=False,t=target:self.window().goto(t))
-            self.actions.addWidget(button)
+            (self.m_gpu,'history','性能历史'),(self.sys_card,'hardware','硬件信息'),
+            (self.k_io,'history','性能历史'),(self.gpu_strip,'hardware','硬件信息'))]
+        # 标题行右侧：开机时长（侧边栏已有各页入口，这里不再重复放导航按钮）
+        self.uptime = _caption("", faint=True)
+        self.uptime.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.actions.addWidget(self.uptime, 0, Qt.AlignVCenter)
+        self.copy_btn = PushButton(FIF.COPY, "复制概览")
+        self.copy_btn.setToolTip("复制当前负载、分区容量和网络速率")
+        self.copy_btn.setEnabled(False)
+        self.copy_btn.clicked.connect(self._copy_snapshot)
+        self.actions.addWidget(self.copy_btn)
 
         cfg = get_settings()
         self.set_history(cfg.history_points)
@@ -319,7 +427,7 @@ class OverviewPage(BasePage):
 
     # ---------------- 构建
     def _build_kpis(self) -> None:
-        row = QHBoxLayout()
+        row = self.kpi_grid = QGridLayout()
         row.setSpacing(12)
         self.k_cpu = _KpiCard("CPU", "CHART_CPU", FIF.SPEED_HIGH)
         self.k_mem = _KpiCard("内存", "CHART_MEM", FIF.TILES)
@@ -328,13 +436,17 @@ class OverviewPage(BasePage):
         self.k_net = _KpiCard("网络下载", "CHART_NET_DOWN", FIF.WIFI, unit="B/s",
                               series=[("下载", "CHART_NET_DOWN"), ("上传", "CHART_NET_UP")],
                               y_max=None)
+        # 没有可读取的独立显卡时，用「磁盘读取 / 写入」替代 GPU 卡片（与「网络下载 / 上传」同构）
+        self.k_io = _KpiCard("磁盘读取", "CHART_DISK", FIF.SYNC, unit="B/s",
+                             series=[("读取", "CHART_DISK"), ("写入", "CHART_GPU")],
+                             y_max=None)
         self.k_disk.spark.set_series_color(0, "CHART_DISK")
-        for c in (self.k_cpu, self.k_mem, self.k_disk, self.k_gpu, self.k_net):
-            row.addWidget(c, 1)
+        row.addWidget(self.k_gpu, 0, 3)
+        self.k_gpu.hide()
         self.vbox.addLayout(row)
 
     def _build_metrics(self) -> None:
-        row = QHBoxLayout()
+        row = self.metric_grid = QGridLayout()
         row.setSpacing(12)
         self.m_cpu = _MetricCard(
             "处理器", FIF.SPEED_HIGH, "CHART_CPU",
@@ -348,9 +460,11 @@ class OverviewPage(BasePage):
             "内存", FIF.TILES, "CHART_MEM",
             ["已用", "可用", "总量", "已提交"],
             [("使用率", "CHART_MEM")], "内存")
-        for c in (self.m_cpu, self.m_gpu, self.m_mem):
-            row.addWidget(c, 1)
+        row.addWidget(self.m_gpu, 0, 1)
+        self.m_gpu.hide()
         self.vbox.addLayout(row)
+        self.gpu_strip = _GpuStrip()
+        self.vbox.addWidget(self.gpu_strip)
 
     def _build_cores(self) -> None:
         self.c_card = Card("CPU 各核心", "悬停查看平均与峰值", icon=FIF.IOT)
@@ -361,7 +475,7 @@ class OverviewPage(BasePage):
         self.vbox.addWidget(self.c_card)
 
     def _build_bottom(self) -> None:
-        row = QHBoxLayout()
+        row = self.bottom = QBoxLayout(QBoxLayout.LeftToRight)
         row.setSpacing(12)
 
         self.d_card = Card("磁盘分区", icon=FIF.FOLDER)
@@ -433,6 +547,63 @@ class OverviewPage(BasePage):
         return card
 
     # ---------------- 主窗口接口
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._reflow()
+
+    def _reflow(self) -> None:
+        margins = self.view.layout().contentsMargins()
+        width = self.viewport().width() - margins.left() - margins.right()
+        split = width < 880
+        metric_cols = 1 if width < 645 else 3 if self._gpu_mode and width >= 990 else 2
+        key = (split, metric_cols, bool(self._gpu_mode))
+        if key == self._layout_key:
+            return
+        self._layout_key = key
+        for grid in (self.kpi_grid, self.metric_grid):
+            while grid.count():
+                grid.takeAt(0)
+            for i in range(grid.columnCount()):
+                grid.setColumnStretch(i, 0)
+        cards = [self.k_cpu, self.k_mem, self.k_disk, self.k_gpu if self._gpu_mode else self.k_io, self.k_net]
+        # 窄窗口用 3 + 2 排列，第二行的两张速率卡平分宽度。
+        for i, card in enumerate(cards):
+            if split:
+                span = 2 if i < 3 else 3
+                self.kpi_grid.addWidget(card, i // 3, i % 3 * span, 1, span)
+            else:
+                self.kpi_grid.addWidget(card, 0, i)
+        for i in range(6 if split else 5):
+            self.kpi_grid.setColumnStretch(i, 1)
+        metrics = [self.m_cpu, self.m_gpu, self.m_mem] if self._gpu_mode else [self.m_cpu, self.m_mem]
+        for i, card in enumerate(metrics):
+            span = 2 if i == 2 and metric_cols == 2 else 1
+            self.metric_grid.addWidget(card, i // metric_cols, i % metric_cols, 1, span)
+        for i in range(metric_cols):
+            self.metric_grid.setColumnStretch(i, 1)
+        self.bottom.setDirection(QBoxLayout.TopToBottom if split else QBoxLayout.LeftToRight)
+
+    def _copy_snapshot(self):
+        data = self.latest_sample
+        if not data:
+            return
+        lines = []
+        if cpu := data.get("cpu"):
+            lines.append(f"CPU {cpu.percent:.1f}%")
+        if mem := data.get("mem"):
+            lines.append(f"内存 {mem.percent:.1f}%（{_gb(mem.used_bytes)} / {_gb(mem.total_bytes)} GB）")
+        gpu = data.get("gpu")
+        if gpu and gpu.available and gpu.utilization is not None:
+            lines.append(f"GPU {gpu.utilization:.1f}%")
+        for disk in data.get("disks") or []:
+            lines.append(f"{disk.mount} 已用 {disk.percent:.1f}%　可用 {sys_stats.fmt_bytes(disk.free_bytes)}")
+        if io := data.get("io"):
+            lines.append(f"下载 {_rate_short(io.net_down_bps)}　上传 {_rate_short(io.net_up_bps)}")
+            lines.append(f"读取 {_rate_short(io.disk_read_bps)}　写入 {_rate_short(io.disk_write_bps)}")
+        if lines:
+            QApplication.clipboard().setText("\n".join(lines))
+            notify(self, "success", "已复制系统概览", duration=1400)
+
     def set_animated(self, on: bool) -> None:
         for m in (self.m_cpu, self.m_gpu, self.m_mem):
             m.gauge.set_animated(on)
@@ -443,7 +614,7 @@ class OverviewPage(BasePage):
             m.chart.set_capacity(points)
         self.net_chart.set_capacity(points)
         self.disk_chart.set_capacity(points)
-        for k in (self.k_cpu, self.k_mem, self.k_disk, self.k_gpu, self.k_net):
+        for k in (self.k_cpu, self.k_mem, self.k_disk, self.k_gpu, self.k_io, self.k_net):
             k.spark.set_capacity(min(points, 40))
         self.cores.set_capacity(min(points, 40))
         try:
@@ -476,6 +647,7 @@ class OverviewPage(BasePage):
             self.disk_chart.push_values(io.disk_read_bps, io.disk_write_bps)
             # 磁盘迷你图以 100 MB/s 为满量程
             self.k_disk.spark.push_values(min(100.0, (io.disk_read_bps + io.disk_write_bps) / 1024**2))
+            self.k_io.spark.push_values(io.disk_read_bps, io.disk_write_bps)
         self._pending_render = not self.isVisible()
         if not self._pending_render:
             self._render(data)
@@ -487,6 +659,7 @@ class OverviewPage(BasePage):
             self._render(self.latest_sample)
 
     def _render(self, data: dict) -> None:
+        self.copy_btn.setEnabled(bool(data))
         cpu = data.get("cpu")
         mem = data.get("mem")
         gpu = data.get("gpu")
@@ -554,9 +727,30 @@ class OverviewPage(BasePage):
         if getattr(mem, "commit_total_bytes", 0):
             m.info.set("已提交", f"{_gb(mem.commit_used_bytes)}/{_gb(mem.commit_total_bytes)} GB")
 
+    def _set_gpu_mode(self, on: bool) -> None:
+        """切换「显卡详情」与「紧凑显卡 + 磁盘读写」布局，只在状态变化时调整控件。"""
+        if on == self._gpu_mode:
+            return
+        self._gpu_mode = on
+        self.k_gpu.setVisible(on)
+        self.m_gpu.setVisible(on)
+        self.k_io.setVisible(not on)
+        self.gpu_strip.setVisible(not on)
+        self._reflow()
+
     def _update_gpu(self, gpu) -> None:
         k, m = self.k_gpu, self.m_gpu
         if gpu is None or not gpu.available or gpu.utilization is None:
+            if not self._gpu_seen:
+                # 从未读到过显卡数据（非 N 卡 / 无驱动）：收起显卡详情，显示紧凑卡片
+                self._set_gpu_mode(False)
+                if gpu is not None and gpu.name and gpu.name != "未检测到独立显卡":
+                    name = gpu.name
+                else:
+                    name = _display_adapter()
+                self.gpu_strip.set_gpu(name, "占用率与显存读取目前仅支持 NVIDIA 显卡")
+                return
+            # 曾经可用、本轮读取失败：保留详情布局，只显示不可用状态
             name = gpu.name if gpu is not None else "未检测到独立显卡"
             note = gpu.note if gpu is not None else ""
             k.value.set_value("—", "")
@@ -574,6 +768,8 @@ class OverviewPage(BasePage):
             k.spark.set_placeholder("")
             return
 
+        self._gpu_seen = True
+        self._set_gpu_mode(True)
         util = float(gpu.utilization)
         lvl = status_spec(util)
         k.value.set_value(f"{util:.0f}", "%")
@@ -617,12 +813,17 @@ class OverviewPage(BasePage):
             txt = f"{len(disks)} 个分区　·　共 {sys_stats.fmt_bytes(total)}"
             if self.d_summary.text() != txt:
                 self.d_summary.setText(txt)
+        else:
+            self.d_summary.setText("未读取到分区")
+            self.k_disk.value.set_value("—", "")
+            self.k_disk.pill.set_state("未上报", "gray")
+            self.k_disk.sub.setText("等待磁盘数据")
 
         sysd = next((d for d in disks if d.mount.upper().startswith(self._sys_drive)),
                     disks[0] if disks else None)
         k = self.k_disk
         if sysd is not None:
-            k.value.set_value(f"{sysd.percent:.0f}")
+            k.value.set_value(f"{sysd.percent:.0f}", "%")
             k.pill.set_percent(sysd.percent)
             k.sub.setText(f"可用 {sys_stats.fmt_bytes(sysd.free_bytes)}")
 
@@ -638,9 +839,20 @@ class OverviewPage(BasePage):
         busy = io.net_down_bps + io.net_up_bps > 1024 * 1024
         k.pill.set_state("活跃" if busy else "空闲", "blue" if busy else "gray")
 
+        if self._gpu_mode is False:
+            k = self.k_io
+            k.value.set_value(*_rate_parts(io.disk_read_bps))
+            k.sub.setText(f"写入 {_rate_short(io.disk_write_bps)}")
+            busy = io.disk_read_bps + io.disk_write_bps > 20 * 1024 * 1024
+            k.pill.set_state("繁忙" if busy else "空闲", "amber" if busy else "gray")
+
     def _update_sys(self, info, cpu, gpu, mem) -> None:
         if info is not None:
-            self.f["已运行"].set(sys_stats.fmt_uptime(info.uptime_seconds))
+            up = sys_stats.fmt_uptime(info.uptime_seconds)
+            self.f["已运行"].set(up)
+            text = f"已开机 {up}"
+            if self.uptime.text() != text:
+                self.uptime.setText(text)
         if self._static_done:
             return
         if info is None:
@@ -651,7 +863,8 @@ class OverviewPage(BasePage):
         self.f["处理器"].set(info.cpu_model or (cpu.model if cpu else "—"))
         if cpu is not None:
             self.f["核心 / 线程"].set(f"{cpu.cores} 核 {cpu.logical} 线程")
-        self.f["显卡"].set(gpu.name if gpu is not None else "—")
+        gname = gpu.name if gpu is not None and gpu.available else ""
+        self.f["显卡"].set(_clean_gpu(gname or _display_adapter()) or "—")
         if mem is not None:
             self.f["内存总量"].set(sys_stats.fmt_bytes(mem.total_bytes))
         self._static_done = True

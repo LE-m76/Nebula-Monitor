@@ -50,6 +50,14 @@ PAGES = [
     ("settings", FIF.SETTING, "设置", "ui.settings_page:SettingsPage"),
 ]
 
+# 侧栏分组：键为每组第一个页面
+NAV_GROUPS = {
+    "overview": "监控",
+    "devices": "设备与硬件",
+    "storage": "系统维护",
+    "tools": "工具",
+}
+
 
 def apply_theme_mode(mode: str) -> None:
     target = {"light": Theme.LIGHT, "dark": Theme.DARK}.get(mode)
@@ -202,6 +210,12 @@ class MainWindow(FluentWindow):
             self.lazy.append(lp)
             pos = (NavigationItemPosition.BOTTOM if name == "settings"
                    else NavigationItemPosition.SCROLL)
+            group = NAV_GROUPS.get(name)
+            if group is not None:
+                # 折叠时标题高度为 0，只剩分隔线；展开时显示分组名
+                if i:
+                    self.navigationInterface.addSeparator(pos)
+                self.navigationInterface.addItemHeader(group, pos)
             self.addSubInterface(lp, icon, text, pos)
         self.navigationInterface.addItem(
             routeKey="theme_toggle",
@@ -223,6 +237,7 @@ class MainWindow(FluentWindow):
         self.stackedWidget.currentChanged.connect(self._on_page_changed)
 
         self._build_titlebar_tools()
+        self._jump_shortcut = QShortcut(QKeySequence("Ctrl+K"), self, activated=self._quick_jump)
 
         # ---- 采集 ----
         self.poller = StatsPoller(interval_ms=self.cfg.refresh_ms)
@@ -257,6 +272,8 @@ class MainWindow(FluentWindow):
         self.switchTo(self.lazy[idx])
         self.lazy[idx].ensure()
         self._fit_initial_geometry()
+        if self.width() >= 1180 and not self.cfg.compact:
+            self.navigationInterface.expand(useAni=False)
 
     # ================================================================ 布局
     def _fit_initial_geometry(self) -> None:
@@ -281,6 +298,12 @@ class MainWindow(FluentWindow):
         lay.setContentsMargins(0, 0, 12, 0)
         lay.setSpacing(6)
 
+        self.jump_btn = PushButton(FIF.SEARCH, "搜索    Ctrl+K")
+        self.jump_btn.setAccessibleName("搜索页面和工具")
+        self.jump_btn.setToolTip("搜索页面和工具 (Ctrl+K)")
+        self.jump_btn.clicked.connect(self._quick_jump)
+        lay.addWidget(self.jump_btn)
+        lay.addSpacing(6)
         self.live = LiveChip()
         lay.addWidget(self.live)
 
@@ -308,6 +331,34 @@ class MainWindow(FluentWindow):
         # 窗口按钮在 hBoxLayout 末尾的子布局里，插到它前面
         tb = self.titleBar
         tb.hBoxLayout.insertWidget(tb.hBoxLayout.count() - 1, box, 0, Qt.AlignVCenter)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "jump_btn"):
+            text = "搜索    Ctrl+K" if self.width() >= 980 else "搜索"
+            if self.jump_btn.text() != text:
+                self.jump_btn.setText(text)
+            self.live.setVisible(self.width() >= 800)
+
+    def _quick_jump(self):
+        if self._closing or QApplication.activeModalWidget():
+            return
+        from ui.workspace import QuickJump
+        dialog = QuickJump(self, PAGES)
+        dialog.exec()
+        key = dialog.choice
+        dialog.deleteLater()
+        if not key:
+            return
+        if key == "floating":
+            self.toggle_floating()
+        elif any(name == key for name, *_ in PAGES):
+            self.goto(key)
+            if key == "tools":
+                self.page("tools").show_catalog()
+        else:
+            self.goto("tools")
+            self.page("tools").open_tool(key)
 
     def _on_page_created(self, page) -> None:
         if hasattr(page, "on_changed"):           # 设置页
@@ -682,6 +733,7 @@ class MainWindow(FluentWindow):
         for lp in self.lazy:
             if lp.page is None:
                 continue
+            lp.page.apply_page_layout()
             if hasattr(lp.page, "set_animated"):
                 lp.page.set_animated(self.cfg.animations)
             if hasattr(lp.page, "set_history"):

@@ -2,15 +2,16 @@
 # 打包命令：pyinstaller nebula-monitor.spec
 
 # -*- mode: python ; coding: utf-8 -*-
-from PyInstaller.utils.hooks import collect_submodules
+from PyInstaller.utils.hooks import collect_submodules, collect_dynamic_libs, collect_delvewheel_libs_directory, copy_metadata
 
 block_cipher = None
+sp_data, sp_binaries = collect_delvewheel_libs_directory('sentencepiece')
 
 a = Analysis(
     ['app.py'],
     pathex=['.'],
-    binaries=[],
-    datas=[
+    binaries=collect_dynamic_libs('ctranslate2') + sp_binaries,
+    datas=sp_data + copy_metadata('ctranslate2') + copy_metadata('sentencepiece') + [
         ('assets/app.ico', 'assets'),
         ('assets/app.png', 'assets'),
     ],
@@ -34,6 +35,8 @@ a = Analysis(
         'ui.floating_layout', 'core.process_traffic',
         'ui.storage_page',
         'ui.history_page',
+        'ui.history_chart',
+        'ui.empty_state',
         'ui.startup_page',
         'ui.utilities_page',
         'ui.tools', 'ui.tools.base', 'ui.tools.services',

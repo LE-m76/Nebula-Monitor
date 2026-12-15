@@ -1,5 +1,6 @@
 """Shared Fluent building blocks for feature pages."""
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QTableWidgetItem, QHeaderView, QAbstractItemView
 from qfluentwidgets import TableWidget, PushButton, CaptionLabel, FluentIcon
 from ui.common import BasePage, Card, TaskWorker, notify
@@ -14,6 +15,12 @@ def table(headers, height=300):
     t.setSelectionBehavior(QAbstractItemView.SelectRows)
     t.setSelectionMode(QAbstractItemView.SingleSelection)
     t.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+    t.horizontalHeader().setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+    # 表头文字与单元格文字左边对齐（单元格自带约 16px 内边距）
+    t.horizontalHeader().setStyleSheet("QHeaderView::section{padding-left:20px;}")
+    t.verticalHeader().setDefaultSectionSize(40)
+    t.setWordWrap(False)
+    t.setTextElideMode(Qt.ElideMiddle)
     t.setMinimumHeight(height)
     return t
 
@@ -67,14 +74,26 @@ class DetailCard(Card):
             super().keyPressEvent(event)
 
 
+class StatusLine(CaptionLabel):
+    """页面状态说明：弱化颜色，没有内容时不占位置。"""
+
+    def __init__(self, text=''):
+        super().__init__(text)
+        self.setWordWrap(True)
+        self.setTextColor(QColor("#6B7280"), QColor("#9AA3B2"))
+        self.setVisible(bool(text))
+
+    def setText(self, text):  # noqa: N802 (Qt 风格)
+        super().setText(text)
+        self.setVisible(bool(text))
+
+
 class FeaturePage(BasePage):
     def __init__(self,name,title,subtitle='',parent=None):
         super().__init__(name,title,subtitle,parent)
         self._tasks = []
-        self.status = CaptionLabel('')
-        self.status.setWordWrap(True)
+        self.status = StatusLine()
         self.vbox.addWidget(self.status)
-        self.button('返回概览',lambda:self.window().goto('overview'))
 
     def button(self, text, fn, layout=None):
         b = PushButton(text)

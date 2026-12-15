@@ -1,13 +1,13 @@
 # Nebula Monitor · 星云监控
 
-面向 Windows 10 / 11 的桌面监控工具。查看 CPU、显卡、内存和网速，定位占用带宽的进程，检查电池健康度，也可以随时截图翻译或提取文字。
+星云监控 · Windows 10/11 系统监控与桌面工具，支持 CPU/GPU、进程网速、蓝牙电量和电池健康监测，提供磁盘清理、中英离线翻译、截图 OCR 与剪贴板管理。
 
 ![Python](https://img.shields.io/badge/Python-3.12%20CI-3776AB?logo=python&logoColor=white)
 ![PySide6](https://img.shields.io/badge/PySide6-6.x-41CD52?logo=qt&logoColor=white)
 ![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0078D6?logo=windows&logoColor=white)
 ![License](https://img.shields.io/badge/License-GPLv3-blue)
 
-**[下载 v2.5.0 便携版（Windows x64 ZIP）](https://github.com/LE-m76/Nebula-Monitor/releases/download/v2.5.0/Nebula-Monitor-2.5.0-windows-x64.zip)** · [最新发布与单文件 EXE](https://github.com/LE-m76/Nebula-Monitor/releases/latest) · [界面预览](#界面预览) · [从源码运行](#从源码运行)
+**[下载 v2.6.1 便携版（Windows x64 ZIP）](https://github.com/LE-m76/Nebula-Monitor/releases/download/v2.6.1/Nebula-Monitor-2.6.1-windows-x64.zip)** · [直接下载启动程序 EXE](https://github.com/LE-m76/Nebula-Monitor/releases/download/v2.6.1/Nebula.Monitor.exe) · [最新发布](https://github.com/LE-m76/Nebula-Monitor/releases/latest) · [界面预览](#界面预览) · [从源码运行](#从源码运行)
 
 | 系统概览（浅色） | 系统概览（深色） |
 | --- | --- |
@@ -15,13 +15,53 @@
 
 ## 下载与升级
 
-- **首次使用**　解压便携包，双击 `Nebula-Monitor-2.5.0.exe`。也可以从发布页直接下载 `Nebula.Monitor.exe`。两种方式任选其一，无需安装 Python。
+- **首次使用**　解压便携包，双击 `Nebula-Monitor-2.6.1.exe`。也可以从发布页直接下载 `Nebula.Monitor.exe`。两种方式任选其一，无需安装 Python。
 - **升级旧版**　在「设置 → 检查更新」查看版本说明，选择「下载并安装」。若手动升级，请先右键托盘图标选择「退出」，再运行新版。程序只允许一个实例运行。
-- **校验便携包**　在下载目录运行下面的 PowerShell 命令，将结果与 [SHA256SUMS-2.5.0.txt](https://github.com/LE-m76/Nebula-Monitor/releases/download/v2.5.0/SHA256SUMS-2.5.0.txt) 中的 ZIP 校验值对照。
+- **校验便携包**　在下载目录运行下面的 PowerShell 命令，将结果与 [SHA256SUMS-2.6.1.txt](https://github.com/LE-m76/Nebula-Monitor/releases/download/v2.6.1/SHA256SUMS-2.6.1.txt) 中的 ZIP 校验值对照。
 
 ```powershell
-Get-FileHash .\Nebula-Monitor-2.5.0-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\Nebula-Monitor-2.6.1-windows-x64.zip -Algorithm SHA256
 ```
+
+## v2.6.1 更新
+
+修复语言包下载时的 HTTP 403 错误。下载显示百分比，连接中断后最多自动重试两次，并在服务器支持时续传。
+
+按 `Ctrl+K` 搜索页面或工具，使用方向键选择，按 Enter 打开。实用工具可以收藏，设置支持 `Ctrl+F` 搜索。在「设置 → 外观」开启紧凑布局，可以缩小页面边距。
+
+### 选择翻译引擎
+
+在「实用工具 → 翻译」选择引擎。文字、图片和截图翻译共用该选择，应用会记住上次使用的引擎与语言。切换引擎会保留原文并清空旧译文。
+
+| 引擎 | 使用方式 | 原文处理位置 |
+| --- | --- | --- |
+| 星云离线 | 打开「语言包」下载或导入英译中、中译英两个方向的官方 1.9 语言包。选「自动检测」时根据文字切换中英方向。 | 在本机 CPU 上执行，结束或取消时释放模型。 |
+| LibreTranslate | 在「服务设置」中填写自建服务地址，例如 `http://127.0.0.1:5000` 或远程 HTTPS 地址。密钥仅在当前会话有效。 | 发送至指定服务，可用语言取决于服务端。 |
+| MyMemory | 选择语言即可使用，支持原有的 14 种语言。 | 发送至 MyMemory 在线服务。 |
+
+首次使用时，若两份本机语言包均已安装，默认启用星云离线。其他情况下默认使用 MyMemory。语言包位于 `%LOCALAPPDATA%\NebulaMonitor\models`，每个方向下载约 70 MB，安装时校验 SHA-256。离线翻译失败时可手动切换引擎。
+
+离线引擎适配了 [Argos Translate](https://github.com/argosopentech/argos-translate) 的分词和译文解码方式，使用 [CTranslate2](https://github.com/OpenNMT/CTranslate2) 和 [SentencePiece](https://github.com/google/sentencepiece)。[官方语言包索引](https://github.com/argosopentech/argospm-index) 中的中英模型源于 Jörg Tiedemann 和 Santhosh Thottingal 的 OPUS-MT，原模型采用 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)，各包内附作者说明。[LibreTranslate](https://github.com/LibreTranslate/LibreTranslate) 通过独立服务接入。
+
+### 其他改进
+
+- 在系统概览、电池管理、硬件信息页复制数据。网络连接可按 PID 定位进程，进程表和网络表支持 `Ctrl+C`。
+- 历史记录支持导出清理记录。空间分析可以筛选子目录和大文件，启动项可筛选文件缺失的条目。
+- 清理页支持停止扫描和只选安全项，系统优化可重新评估并复制执行日志。
+- 实用工具支持键盘操作、返回定位和剪贴板快捷键，改进图片转换、文件校验与重命名的任务状态。
+
+## v2.5.1 界面优化
+
+本版只调整界面与交互，功能和数据处理方式不变。
+
+- **侧栏分组**：分为「监控」「设备与硬件」「系统维护」「工具」四组，折叠时以分隔线区分。各页面去掉重复的「返回概览」按钮，页面说明文字统一弱化显示。
+- **系统概览**：没有 NVIDIA 显卡时收起空白的显卡卡片，改为一行显示集成显卡名称，处理器和内存各占半宽；顶部的 GPU 指标换成磁盘读取速率。历史曲线按峰值自动缩放刻度，各核心小图不再被圆角裁切。
+- **网络 / 进程**：首次采样前显示占位数值和简短提示；「进程网速」有独立标题和「← 返回进程列表」；占用接近 0 的进程不再显示空进度条。
+- **电池管理 / 硬件信息**：加载时显示与最终布局一致的骨架占位。电池页显示电池图形、预计续航和本次查看期间的电量曲线，无电池设备显示说明；硬件卡片按内容高度排列，顶部汇总型号与关键规格。
+- **启动项**：改为列表，显示程序图标、命令、范围和开关，可搜索、按状态筛选，右键打开文件位置或复制命令。
+- **历史记录**：新增所选时段的平均值、峰值与累计流量；曲线带时间刻度、可点击图例和悬停读数；数据不足和无记录时给出提示。
+- **翻译 / 文字提取 / 剪贴板**：图片以附件形式显示在原文卡片内，字数接近上限时变色，翻译中显示占位；文字提取在宽窗口左图右文，空白时为拖放区；剪贴板记录显示类型图标、相对时间和悬停操作，深色主题下图标正常显示。
+- **表格**：表头与单元格文字左对齐，数值列右对齐。
 
 ## v2.5.0 新功能
 
@@ -43,11 +83,11 @@ Get-FileHash .\Nebula-Monitor-2.5.0-windows-x64.zip -Algorithm SHA256
 
 ## 界面预览
 
-本页 24 张截图均来自 v2.5.0，使用示例数据。点击图片可查看大图。
+工具目录和翻译页预览来自 v2.6.0，其他预览来自 v2.5.0，均使用示例数据。点击图片可查看大图。
 
 | 实用工具 | 图片识别与翻译 |
 | --- | --- |
-| ![分组工具卡片](docs/screenshots/tools.png) | ![框选截图后自动识别并翻译](docs/screenshots/translate.png) |
+| ![分组工具卡片](docs/screenshots/tools.png) | ![中英离线翻译](docs/screenshots/translate.png) |
 
 | 本地文字提取 | 剪贴板管理 |
 | --- | --- |
@@ -107,7 +147,7 @@ Get-FileHash .\Nebula-Monitor-2.5.0-windows-x64.zip -Algorithm SHA256
 ## 隐私与使用范围
 
 - Windows 在本机识别图片，缺少识别语言时可在 Windows「时间和语言」中安装相应的文字识别组件。只需提取文字时，使用「文字提取」即可离线完成。
-- 翻译需联网。点击翻译或确认截图选区后，应用将原文分段发送给 [MyMemory](https://mymemory.translated.net/doc/spec.php)，图片留在本机。每次最多输入 5,000 字符，匿名请求受[服务额度](https://mymemory.translated.net/doc/usagelimits.php)限制。请勿提交敏感文字。
+- 每次翻译最多输入 5,000 字符。图片留在本机，确认截图选区后会立即使用当前引擎翻译。发送敏感文字前请检查引擎和服务地址。[MyMemory](https://mymemory.translated.net/doc/spec.php) 的匿名请求受[服务额度](https://mymemory.translated.net/doc/usagelimits.php)限制。
 - 剪贴板自动记录默认关闭，仅记录开启后复制的内容。历史和收藏合计最多 50 条、48 MB，退出程序时清空。复制敏感内容前请暂停记录。清理历史不会改变 Windows 系统剪贴板。
 - 进程统计包含 TCP 和 UDP 的本机回环流量。榜单仅列正在运行的进程，本次会话总量包含已退出进程的流量。Windows 拒绝读取网络事件时会提示原因，并尝试显示已建立的 TCP 连接数。
 - 部分电池和硬件指标取决于驱动上报。电池健康度为充满容量与设计容量之比，续航和充满时间会随功耗变化。无电池的设备会显示说明。
@@ -206,7 +246,7 @@ python -m venv .venv
 | 截图与剪贴板 | Qt QScreen 读取单屏图像，QClipboard 管理会话记录，RegisterHotKey 按用户设置注册快捷键。 |
 | 本地存储 | JSON 保存设置，SQLite 保存性能和清理记录，CSV 用于导出性能数据。 |
 | 图片处理 | Pillow 负责转换、裁剪、旋转和水印。Qt QImageReader 读取缩略图。 |
-| 翻译 | Windows.Media.Ocr 在本机提取文字，Python urllib 通过 HTTPS 查询 MyMemory。 |
+| 翻译 | Windows.Media.Ocr 本机识别，CTranslate2 与 SentencePiece 执行本机翻译，urllib 接入 LibreTranslate 和 MyMemory。 |
 | 构建与发布 | PyInstaller 打包为单文件 EXE，GitHub Actions 从版本标签构建 Windows 发布附件。 |
 
 ## 性能设计

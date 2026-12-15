@@ -259,6 +259,8 @@ class ImageConversionPanel(QWidget):
         card = Card("待转换图片", icon=FIF.PHOTO)
         self.count_pill = StatusPill("0 张", "gray")
         card.head.insertWidget(card.head.indexOf(card.hint_label) + 1, self.count_pill)
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
         self.add_btn = PushButton(FIF.ADD, "添加图片")
         self.add_btn.clicked.connect(self._pick_files)
         self.add_dir_btn = PushButton(FIF.FOLDER_ADD, "添加文件夹")
@@ -266,7 +268,12 @@ class ImageConversionPanel(QWidget):
         self.clear_btn = TransparentPushButton(FIF.DELETE, "清空")
         self.clear_btn.clicked.connect(self._clear)
         for b in (self.add_btn, self.add_dir_btn, self.clear_btn):
-            card.head_right.addWidget(b)
+            actions.addWidget(b)
+        actions.addStretch(1)
+        self.actions_box = QWidget()
+        self.actions_box.setLayout(actions)
+        actions.setContentsMargins(0, 0, 0, 0)
+        card.body.addWidget(self.actions_box)
 
         self.stack = QStackedWidget()
         self.drop = DropZone()
@@ -298,10 +305,11 @@ class ImageConversionPanel(QWidget):
         for col in (1, 2):
             self.table.horizontalHeaderItem(col).setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.table.installEventFilter(self)
+        self.table.cellActivated.connect(self._open_result)
         self.stack.addWidget(self.table)
         card.body.addWidget(self.stack, 1)
 
-        self.list_hint = CaptionLabel("可继续拖入文件；选中后按 Delete 键移除")
+        self.list_hint = CaptionLabel("双击已完成的图片打开输出目录，按 Delete 移出列表")
         self.list_hint.setTextColor(QColor("#8F9BAD"), QColor("#7D8797"))
         card.body.addWidget(self.list_hint)
         return card
@@ -552,6 +560,12 @@ class ImageConversionPanel(QWidget):
         self._refresh_state()
         self._load_thumbs(added)
 
+    def _open_result(self, row: int, column: int) -> None:
+        if 0 <= row < len(self._files) and self._files[row]["dst"]:
+            folder = os.path.dirname(self._files[row]["dst"])
+            if not os.path.isdir(folder) or not QDesktopServices.openUrl(QUrl.fromLocalFile(folder)):
+                notify(self, "warning", "无法打开输出目录", folder)
+
     def _append_row(self, i: int) -> None:
         item = self._files[i]
         r = self.table.rowCount()
@@ -588,10 +602,10 @@ class ImageConversionPanel(QWidget):
 
     def _on_thumbs(self, pairs) -> None:
         for path, img in pairs:
-            icon = square_icon(img)
-            self._thumbs[path] = icon
             idx = self._index.get(os.path.normcase(os.path.abspath(path)))
             if idx is not None and idx < self.table.rowCount():
+                icon = square_icon(img)
+                self._thumbs[path] = icon
                 it = self.table.item(idx, 0)
                 if it is not None:
                     it.setIcon(icon)
@@ -609,7 +623,7 @@ class ImageConversionPanel(QWidget):
     def _remove_rows(self, rows: list[int]) -> None:
         for r in sorted(set(rows), reverse=True):
             if 0 <= r < len(self._files):
-                self._files.pop(r)
+                self._thumbs.pop(self._files.pop(r)["path"], None)
                 self.table.removeRow(r)
         self._reindex()
         self._refresh_state()
@@ -622,6 +636,7 @@ class ImageConversionPanel(QWidget):
         if self._busy():
             return
         self._files.clear()
+        self._thumbs.clear()
         self._index.clear()
         self.table.setRowCount(0)
         self._refresh_state()
@@ -656,15 +671,13 @@ class ImageConversionPanel(QWidget):
     def _recolor_status(self, *_):
         for r in range(self.table.rowCount()):
             self._paint_status(r)
-        self._refresh_state()
 
     def _refresh_state(self) -> None:
         n = len(self._files)
         has = n > 0
         self.stack.setCurrentIndex(1 if has else 0)
         self.list_hint.setVisible(has)
-        for b in (self.add_btn, self.add_dir_btn, self.clear_btn):
-            b.setVisible(has)
+        self.actions_box.setVisible(has)
         total = sum(f["size"] for f in self._files)
         self.count_pill.set_state(f"{n} 张 · {fmt_size(total)}" if has else "0 张",
                                   "blue" if has else "gray")
@@ -703,7 +716,7 @@ class ImageConversionPanel(QWidget):
 
     # ------------------------------------------------------------ 转换
     def _busy(self) -> bool:
-        return self._job is not None and self._job.isRunning()
+        return self._job is not None
 
     def _run_or_cancel(self) -> None:
         if self._busy():
@@ -739,8 +752,7 @@ class ImageConversionPanel(QWidget):
         self.progress.show()
         self.run_btn.setText("停止")
         self.run_btn.setIcon(FIF.PAUSE)
-        for b in (self.add_btn, self.add_dir_btn, self.clear_btn):
-            b.setEnabled(False)
+        self.source_card.setEnabled(False)
 
         self._job = TaskWorker(self._convert_all, paths, params, with_progress=True)
         self._job.progress.connect(self._on_progress)
@@ -791,8 +803,7 @@ class ImageConversionPanel(QWidget):
         self.progress.hide()
         self.run_btn.setText("开始转换")
         self.run_btn.setIcon(FIF.PLAY)
-        for b in (self.add_btn, self.add_dir_btn, self.clear_btn):
-            b.setEnabled(True)
+        self.source_card.setEnabled(True)
         for i, f in enumerate(self._files):
             if f["status"] in ("wait", "run"):
                 f["status"] = "skip"

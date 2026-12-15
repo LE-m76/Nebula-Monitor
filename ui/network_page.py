@@ -12,6 +12,7 @@ from collections import deque
 
 from PySide6.QtCore import Qt, QTimer, QUrl, QRectF, QPointF
 from PySide6.QtGui import QDesktopServices, QPainter, QPainterPath, QPen, QColor, QFont, QFontMetricsF
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QHBoxLayout, QVBoxLayout, QGridLayout, QWidget,
     QTableWidgetItem, QHeaderView,
@@ -178,7 +179,36 @@ class GlyphBadge(QWidget):
 
 
 class RateChart(HistoryChart):
-    """吞吐曲线：量程按 KB/MB 取整（200 KB/s、2.5 MB/s），刻度更好读。"""
+    """吞吐曲线：量程按 KB/MB 取整（200 KB/s、2.5 MB/s），刻度更好读。
+
+    没有数据时照常画出网格与刻度，只在中间放一枚小提示胶囊，避免整块空白。
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._hint, self._placeholder = self._placeholder, ""
+
+    def set_placeholder(self, text: str) -> None:
+        self._hint = text
+        self.update()
+
+    def paintEvent(self, e) -> None:
+        super().paintEvent(e)
+        if not self._hint or any(len(s.data) >= 2 for s in self._series):
+            return
+        rect = self._plot_rect()
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        font = ui_font(12)
+        p.setFont(font)
+        w = QFontMetricsF(font).horizontalAdvance(self._hint) + 28
+        pill = QRectF(rect.center().x() - w / 2, rect.center().y() - 14, w, 28)
+        p.setPen(QPen(resolve_color("BORDER"), 1))
+        p.setBrush(resolve_color("CARD"))
+        p.drawRoundedRect(pill, 14, 14)
+        p.setPen(resolve_color("TEXT_SUB"))
+        p.drawText(pill, Qt.AlignCenter, self._hint)
+        p.end()
 
     def _scale_max(self) -> float:
         peak = max((max(s.data) for s in self._series if s.data), default=0.0)
@@ -227,14 +257,27 @@ class StatTile(SimpleCardWidget):
         else:
             self.bar = MiniBar(color, height=5)
             self.bar.setFixedHeight(14)
+            policy = self.bar.sizePolicy()
+            policy.setRetainSizeWhenHidden(True)   # 尚无流量时隐藏占比条，但不让文字跳动
+            self.bar.setSizePolicy(policy)
+            self.bar.hide()
             lay.addWidget(self.bar)
             self.sub = ElidedCaptionLabel("")
             self.sub.setTextColor(*FAINT_TEXT)
             lay.addWidget(self.sub)
 
-    def set_value(self, num: float, rate: bool) -> None:
+        self.set_pending(trend)
+
+    def set_value(self, num: float, rate: bool, muted: bool = False) -> None:
         v, u = split_bytes(num)
         self.value.set_value(v, f"{u}/s" if rate else u)
+        self.value.set_color("TEXT_FAINT" if muted else "TEXT")
+
+    def set_pending(self, rate: bool) -> None:
+        """首轮采样前：淡色「0 B/s」占位，而不是孤零零的破折号。"""
+        self.set_value(0, rate, muted=True)
+        if rate:
+            self.note.setText("正在采样…")
 
 
 class LegendItem(QWidget):
@@ -508,6 +551,7 @@ class Metric(QWidget):
 
     def set(self, value: str, sub: str = "") -> None:
         self.value.set_value(value, self.unit if value != "—" else "")
+        self.value.set_color("TEXT_FAINT" if value == "—" else "TEXT")
         self.sub.setText(sub)
 
 
@@ -641,7 +685,7 @@ class NetworkPage(FeaturePage):
         c.head_right.addWidget(self.select)
         self.chart = RateChart(capacity=self.HISTORY, y_max=None, axis_labels=True,
                                formatter=_axis_rate, min_auto=10 * 1024,
-                               placeholder="正在建立采样基线…")
+                               placeholder="正在建立采样基线，约 2 秒后显示曲线")
         self.chart.setMinimumHeight(220)
         self.chart.add_series('下载', DOWN)
         self.chart.add_series('上传', UP)
@@ -671,6 +715,7 @@ class NetworkPage(FeaturePage):
         c.head_right.addWidget(show_all)
         c.head_right.addWidget(self.show_all)
         self.adapters = AdapterList()
+        self.adapters.hide()              # 首轮数据到达前只显示「正在读取」提示
         c.body.addWidget(self.adapters)
         self.adapter_empty = CaptionLabel("正在读取网卡信息…")
         self.adapter_empty.setTextColor(*FAINT_TEXT)
@@ -682,7 +727,7 @@ class NetworkPage(FeaturePage):
     # ============================================================ 网络连接
     def _build_links(self) -> None:
         lay = self._section("links")
-        c = Card('网络连接', '双击一行可在进程页查看所属程序')
+        c = Card('网络连接', '双击定位进程')
         self.links_card = c
         self.links_count = CaptionLabel("")
         self.links_count.setTextColor(*SUB_TEXT)
@@ -695,6 +740,7 @@ class NetworkPage(FeaturePage):
         self.search = SearchLineEdit()
         self.search.setPlaceholderText('搜索程序、PID、IP 或端口')
         self.search.textChanged.connect(self._filter)
+        QShortcut(QKeySequence.Find, c, self._focus_search, context=Qt.WidgetWithChildrenShortcut)
         bar.addWidget(self.search, 1)
         self.proto = ComboBox()
         self.proto.addItems(["全部协议", "TCP", "UDP"])
@@ -706,6 +752,11 @@ class NetworkPage(FeaturePage):
         self.state_filter.setMinimumWidth(150)
         self.state_filter.currentIndexChanged.connect(self._filter)
         bar.addWidget(self.state_filter)
+        self.copy_link = PushButton(FIF.COPY, "复制连接")
+        self.copy_link.setToolTip("复制选中行（Ctrl+C）")
+        self.copy_link.setEnabled(False)
+        self.copy_link.clicked.connect(self._copy_link)
+        bar.addWidget(self.copy_link)
         c.body.addLayout(bar)
         self.connections = table(['进程', 'PID', '协议', '本地地址', '远端地址', '状态'], 460)
         self.connections.setItemDelegate(PaintDelegate(self.connections, {5: _paint_state}))
@@ -719,7 +770,13 @@ class NetworkPage(FeaturePage):
             head.setSectionResizeMode(col, mode)
             if width:
                 self.connections.setColumnWidth(col, width)
-        self.connections.cellDoubleClicked.connect(self._goto_process)
+        pid_head = self.connections.horizontalHeaderItem(1)
+        if pid_head is not None:  # 数值列：表头与数值同为右对齐
+            pid_head.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.connections.cellActivated.connect(self._goto_process)
+        self.connections.itemSelectionChanged.connect(self._link_selection_changed)
+        QShortcut(QKeySequence.Copy, self.connections, self._copy_link,
+                  context=Qt.WidgetWithChildrenShortcut)
         c.body.addWidget(self.connections)
         self.links_empty = CaptionLabel("正在读取网络连接…")
         self.links_empty.setTextColor(*FAINT_TEXT)
@@ -804,6 +861,9 @@ class NetworkPage(FeaturePage):
             head.setSectionResizeMode(col, mode)
             if width:
                 self.dns_table.setColumnWidth(col, width)
+        ok_head = self.dns_table.horizontalHeaderItem(3)
+        if ok_head is not None:
+            ok_head.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.dns_table.hide()
         dns.body.addWidget(self.dns_table)
         self.dns_status = CaptionLabel(f"点击「测试 DNS」比较 {len(network_tools.RESOLVERS)} 个常用公共 DNS 的响应速度。")
@@ -921,15 +981,25 @@ class NetworkPage(FeaturePage):
             interval = self.sampler.interval or 1.5
             span = round(interval * (self.HISTORY - 1))
             self.axis_left.setText(f"{span} 秒前")
-        self.tile_recv.set_value(received, False)
-        self.tile_sent.set_value(sent, False)
-        total = received + sent
-        elapsed = time.time() - (self.sampler.started or time.time())
-        for tile, part in ((self.tile_recv, received), (self.tile_sent, sent)):
-            share = part / total * 100 if total else 0
-            tile.bar.set_value(share)
-            tile.sub.setText(f"占本次会话流量 {share:.0f}% · 已统计 {fmt_duration(elapsed)}")
+        self._show_totals(received, sent)
         self._render_adapters()
+
+    def _show_totals(self, received: float, sent: float) -> None:
+        total = received + sent
+        started = self.sampler.started or time.time()
+        elapsed = time.time() - started
+        since = time.strftime("%H:%M", time.localtime(started))
+        for tile, part in ((self.tile_recv, received), (self.tile_sent, sent)):
+            tile.set_value(part, False, muted=not part)
+            tile.bar.setVisible(total > 0)
+            if total:
+                share = part / total * 100
+                tile.bar.set_value(share)
+                text = f"占本次会话 {share:.0f}% · 已统计 {fmt_duration(elapsed)}"
+            else:
+                text = f"自 {since} 起统计 · 暂无流量"
+            if tile.sub.text() != text:
+                tile.sub.setText(text)
 
     def _render_adapters(self):
         rows = self.rows if self.show_all.isChecked() else [
@@ -965,16 +1035,35 @@ class NetworkPage(FeaturePage):
         self._clear_history()
         self.chart.set_placeholder("正在采样所选网卡…")
         for tile in (self.tile_down, self.tile_up):
-            tile.value.set_value("—", "")
-            tile.note.setText("")
+            tile.set_pending(True)
+        self.legend_down.set_text("—")
+        self.legend_up.set_text("—")
         if self.rows:
             # 立即用上一帧刷新累计值与列表，速率等下一次采样
             self.rows = list(self.rows)
             selected = self._selected()
-            self.tile_recv.set_value(sum(r['received'] for r in selected), False)
-            self.tile_sent.set_value(sum(r['sent'] for r in selected), False)
+            self._show_totals(sum(r['received'] for r in selected), sum(r['sent'] for r in selected))
 
     # ============================================================ 网络连接
+    def _focus_search(self):
+        self.search.setFocus()
+        self.search.selectAll()
+
+    def _selected_link(self):
+        selected = self.connections.selectionModel().selectedRows()
+        if selected and 0 <= selected[0].row() < len(self.filtered):
+            return self.filtered[selected[0].row()]
+        return None
+
+    def _link_selection_changed(self):
+        self.copy_link.setEnabled(self._selected_link() is not None)
+
+    def _copy_link(self):
+        row = self._selected_link()
+        if row:
+            QApplication.clipboard().setText("\t".join(row))
+            notify(self, "success", "已复制网络连接", duration=1400)
+
     def refresh_connections(self):
         if not self.refresh_btn.isEnabled():
             return
@@ -1023,10 +1112,12 @@ class NetworkPage(FeaturePage):
             if term and term not in " ".join(r[:5] + [CONN_STATES.get(r[5], ("",))[0]]).casefold():
                 continue
             out.append(r)
+        selected = self._selected_link()
         self.filtered = out
         t = self.connections
         t.setUpdatesEnabled(False)
         try:
+            t.clearSelection()
             t.setRowCount(len(out))
             right = Qt.AlignRight | Qt.AlignVCenter
             mono = num_font(13)
@@ -1038,6 +1129,8 @@ class NetworkPage(FeaturePage):
                 set_cell(t, i, 4, r[4], font=mono)
                 label = CONN_STATES.get(r[5], (r[5],))[0]
                 set_cell(t, i, 5, "", paint=r[5], tip=f"{label}（{r[5]}）")
+            if selected in out:
+                t.selectRow(out.index(selected))
         finally:
             t.setUpdatesEnabled(True)
         total = len(self.links)
@@ -1051,11 +1144,14 @@ class NetworkPage(FeaturePage):
         if not 0 <= row < len(self.filtered):
             return
         pid = self.filtered[row][1]  # 切页的 hideEvent 会清空连接表。
+        if not pid.isdecimal():
+            notify(self, "info", "无法定位进程", "Windows 未提供该连接的 PID。")
+            return
         host = self.window()
         host.goto('process')
         p = host.page('process')
-        if p and hasattr(p, 'search'):
-            p.search.setText(pid)
+        if p:
+            p.show_pid(pid)
 
     # ============================================================ 工具：通用
     def _busy(self, button, text, fn, done, *, progress=None, on_error=None):
@@ -1231,7 +1327,7 @@ class NetworkPage(FeaturePage):
             set_cell(t, i, 0, name)
             set_cell(t, i, 1, primary, font=mono)
             set_cell(t, i, 2, secondary, font=mono)
-            set_cell(t, i, 3, f"{count}/{total}", font=mono)
+            set_cell(t, i, 3, f"{count}/{total}", align=Qt.AlignRight | Qt.AlignVCenter, font=mono)
             set_cell(t, i, 4, "", paint=(latency, i),
                      tip=f"中位延迟 {latency:.1f} ms" if latency is not None else "全部查询均超时")
         header = t.horizontalHeader().height() or 38

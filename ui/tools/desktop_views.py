@@ -67,11 +67,13 @@ class Swatch(QWidget):
         if size:
             self.setFixedSize(size, size)
             self.setCursor(Qt.PointingHandCursor)
+            self.setFocusPolicy(Qt.StrongFocus)
         qconfig.themeChanged.connect(self.update)
 
     def set_color(self, color: str) -> None:
         self._color = color
         self.setToolTip(color)
+        self.setAccessibleName(f"复制颜色 {color}" if color else "")
         self.update()
 
     def enterEvent(self, e):
@@ -82,8 +84,14 @@ class Swatch(QWidget):
         self._hover = False
         self.update()
 
+    def keyPressEvent(self, event):
+        if self._color and event.key() in (Qt.Key_Space, Qt.Key_Return, Qt.Key_Enter):
+            self.clicked.emit(self._color)
+            return
+        super().keyPressEvent(event)
+
     def mouseReleaseEvent(self, e):
-        if e.button() == Qt.LeftButton and self._color:
+        if e.button() == Qt.LeftButton and self._color and self.rect().contains(e.pos()):
             self.clicked.emit(self._color)
 
     def paintEvent(self, _e):
@@ -92,8 +100,9 @@ class Swatch(QWidget):
         r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
         if self._color:
             p.setBrush(QColor(self._color))
-            p.setPen(QPen(QColor(theme.accent()) if self._hover else QColor(theme.BORDER_STRONG),
-                          2 if self._hover else 1))
+            active = self._hover or self.hasFocus()
+            p.setPen(QPen(QColor(theme.accent()) if active else QColor(theme.BORDER_STRONG),
+                          2 if active else 1))
         else:
             p.setBrush(QColor(theme.CARD_ALT))
             pen = QPen(QColor(theme.BORDER_STRONG), 1.2)
@@ -116,12 +125,14 @@ def parse_color(text: str) -> QColor | None:
     t = text.strip()
     if not t:
         return None
-    nums = re.findall(r"\d+", t)
     if re.fullmatch(r"#?[0-9a-fA-F]{6}|#?[0-9a-fA-F]{3}", t):
         c = QColor(t if t.startswith("#") else "#" + t)
         return c if c.isValid() else None
-    if len(nums) == 3 and all(0 <= int(n) <= 255 for n in nums):
-        return QColor(*map(int, nums))
+    if t.lower().startswith("rgb(") and t.endswith(")"):
+        t = t[4:-1].strip()
+    parts = t.split(",") if "," in t else t.split()
+    if len(parts) == 3 and all(re.fullmatch(r"[0-9]{1,3}", n.strip()) and int(n) <= 255 for n in parts):
+        return QColor(*map(int, parts))
     return None
 
 
@@ -226,7 +237,7 @@ class ColorView(ToolView):
     def _save_recent(self) -> None:
         from core.config import get_settings
         cfg = get_settings()
-        cfg.recent_colors = list(self.recent[:12])
+        cfg.recent_colors = list(self.recent[:self.MAX_RECENT])
         cfg.save()
 
     def _clear_recent(self) -> None:
@@ -334,8 +345,10 @@ class AwakeView(ToolView):
         self.ring = CountdownRing("AMBER", 204)
         center.addWidget(self.ring, 0, Qt.AlignHCenter)
         self.detail = BodyLabel("")
+        self.detail.setTextFormat(Qt.PlainText)
         self.detail.setAlignment(Qt.AlignCenter)
-        center.addWidget(self.detail, 0, Qt.AlignHCenter)
+        self.detail.setWordWrap(True)
+        center.addWidget(self.detail)
         btns = QHBoxLayout()
         btns.addStretch(1)
         self.start_btn = PrimaryPushButton(FIF.PLAY, "开始保持唤醒")
@@ -353,7 +366,14 @@ class AwakeView(ToolView):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(TwoPane(side, main, side_width=340))
         self.svc.changed.connect(self.sync)
+        self.chips.selected.connect(self._update_preview)
+        self.custom.valueChanged.connect(self._update_preview)
         self.sync()
+
+    def _update_preview(self, *_):
+        if not self.svc.active:
+            seconds = self._seconds()
+            self.ring.set_state(0, fmt_clock(seconds) if seconds else "∞", "未启用", active=False)
 
     def _preset(self, minutes) -> None:
         self.custom_row.setVisible(minutes == -1)
@@ -376,12 +396,16 @@ class AwakeView(ToolView):
 
     def extend(self) -> None:
         if self.svc.active and self.svc.total:
-            self.svc.start(self.svc.remaining() + 30 * 60, self.svc.display)
+            try:
+                self.svc.start(self.svc.remaining() + 30 * 60, self.svc.display)
+            except RuntimeError as exc:
+                notify(self, "error", "延长失败", str(exc))
 
     def sync(self) -> None:
         s = self.svc
+        self.custom.setEnabled(not s.active)
         if not s.active:
-            self.ring.set_state(0, "—", "未启用", active=False)
+            self._update_preview()
             self.detail.setText("选择时长后开始，电脑将不会自动睡眠")
             self.start_btn.setText("开始保持唤醒")
             self.start_btn.setIcon(FIF.PLAY)
@@ -453,8 +477,10 @@ class ReminderView(ToolView):
         self.ring = CountdownRing("CHART_GPU", 204)
         center.addWidget(self.ring, 0, Qt.AlignHCenter)
         self.detail = BodyLabel("")
+        self.detail.setTextFormat(Qt.PlainText)
         self.detail.setAlignment(Qt.AlignCenter)
-        center.addWidget(self.detail, 0, Qt.AlignHCenter)
+        self.detail.setWordWrap(True)
+        center.addWidget(self.detail)
         btns = QHBoxLayout()
         btns.addStretch(1)
         self.start_btn = PrimaryPushButton(FIF.PLAY, "开始计时")
@@ -472,7 +498,13 @@ class ReminderView(ToolView):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(TwoPane(side, main, side_width=340))
         self.svc.changed.connect(self.sync)
+        self.chips.selected.connect(self._update_preview)
+        self.custom.valueChanged.connect(self._update_preview)
         self.sync()
+
+    def _update_preview(self, *_):
+        if not self.svc.active:
+            self.ring.set_state(0, fmt_clock(self._seconds()), "未开始", active=False)
 
     def _seconds(self) -> int:
         v = self.chips.value()
@@ -600,17 +632,14 @@ class AudioView(ToolView):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(card)
-        self._loaded = False
 
     def on_enter(self) -> None:
-        if not self._loaded:
-            self.load()
+        self.load()
 
     def load(self) -> None:
         if self.busy():
             return
         from core import windows_tools
-        self._loaded = True
         self.stack.setCurrentIndex(0)
         self.state.show_state(None, "正在读取音频设备…", loading=True)
         self.pill.set_state("加载中", "gray")
@@ -638,6 +667,8 @@ class AudioView(ToolView):
         self.stack.setCurrentIndex(1)
 
     def confirm_switch(self, device: dict, button) -> None:
+        if self._tasks:
+            return
         name = device.get("name") or "该设备"
         box = MessageBox("切换默认播放设备？", f"将把默认播放设备切换为「{name}」。", self.window())
         box.yesButton.setText("切换")
@@ -646,10 +677,17 @@ class AudioView(ToolView):
             return
         from core import windows_tools
 
-        def done(_):
-            notify(self, "success", "已切换播放设备", name)
+        self.refresh_btn.setEnabled(False)
+        self.list_box.setEnabled(False)
+
+        def finished():
+            self.list_box.setEnabled(True)
+            self.refresh_btn.setEnabled(True)
             self.load()
-        self.run(lambda: windows_tools.set_audio(device["id"]), done, button, "切换中…")
+
+        self.run(lambda: windows_tools.set_audio(device["id"]),
+                 lambda _: notify(self, "success", "已切换播放设备", name),
+                 button, "切换中…", on_finished=finished)
 
 
 # ================================================================ 窗口置顶
@@ -744,6 +782,9 @@ class TopmostView(ToolView):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(TwoPane(side, main, side_width=340))
         hub.topmost_changed.connect(self.sync)
+        self.sync()
+
+    def on_enter(self):
         self.sync()
 
     def _toggle(self, on: bool) -> None:

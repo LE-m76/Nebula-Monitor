@@ -16,6 +16,7 @@ os.environ["QT_QPA_PLATFORM"] = "offscreen"
 os.environ["QT_QPA_FONTDIR"] = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")
 scratch = tempfile.TemporaryDirectory(prefix="nebula-translate-")
 os.environ["APPDATA"] = scratch.name
+os.environ["LOCALAPPDATA"] = scratch.name
 
 from PySide6.QtCore import QEvent, QMimeData, Qt, QUrl
 from PySide6.QtGui import QImage
@@ -31,6 +32,24 @@ def reply(**kwargs):
 
 
 class TranslationTests(unittest.TestCase):
+    def test_pack_request_identifies_app_and_recovers_from_short_read(self):
+        from core import offline_translation as offline
+        from core.updates import VERSION
+        for resumed in (True, False):
+            first = io.BytesIO(b"abc")
+            first.status = 200
+            second = io.BytesIO(b"def" if resumed else b"abcdef")
+            second.status = 206 if resumed else 200
+            second.headers = {"Content-Range": "bytes 3-5/6"}
+            with tempfile.TemporaryDirectory() as tmp, patch.object(offline.time, "sleep"), \
+                    patch.object(offline, "urlopen", side_effect=[first, second]) as open_url:
+                dest = Path(tmp) / "pack"
+                offline._download("https://argos-net.com/test", dest, 6, None, None)
+                self.assertEqual(dest.read_bytes(), b"abcdef")
+                self.assertEqual(open_url.call_args_list[0].args[0].get_header("User-agent"),
+                                 "Nebula-Monitor/" + VERSION)
+                self.assertEqual(open_url.call_args.args[0].get_header("Range"), "bytes=3-")
+
     def test_autodetect_and_plain_text(self):
         result = reply(responseStatus=200, responseData={
             "translatedText": "苹果 &amp; 梨", "detectedLanguage": "en"})
@@ -69,6 +88,40 @@ class TranslationTests(unittest.TestCase):
                 self.assertRaisesRegex(RuntimeError, "网络") as error:
             tr.translate("private text", "en", "zh-CN")
         self.assertNotIn("private text", str(error.exception))
+
+    def test_libre_service_and_private_key(self):
+        with patch.object(tr, "build_opener") as build:
+            build.return_value.open.return_value = reply(
+                translatedText="你好", detectedLanguage={"language": "en"})
+            result = tr.translate("Hello", "auto", "zh-CN", engine="libre",
+                                  endpoint="http://127.0.0.1:5000/translate/", api_key="test-key")
+            self.assertEqual(result, tr.Translation("你好", "en"))
+            request = build.return_value.open.call_args.args[0]
+            self.assertEqual(request.full_url, "http://127.0.0.1:5000/translate")
+            self.assertEqual(json.loads(request.data), dict(q="Hello", source="auto", target="zh",
+                                                            format="text", api_key="test-key"))
+            for url in ("http://example.org", "https://name:pass@example.org", "https://example.org?key=test",
+                        "file:///C:/test", "http://localhost:99999"):
+                with self.assertRaises(ValueError):
+                    tr.translate("Hello", "en", "zh-CN", engine="libre", endpoint=url)
+            self.assertEqual(build.call_count, 1)
+
+    def test_offline_does_not_fall_back_to_a_network_engine(self):
+        from core import offline_translation as offline
+        with patch.object(tr, "_request") as mymemory, patch.object(tr, "_libre") as libre:
+            with self.assertRaisesRegex(ValueError, "语言包"):
+                tr.translate("Hello", "auto", "zh-CN", engine="offline")
+            with self.assertRaises(ValueError):
+                tr.translate("hola", "es", "zh-CN", engine="offline")
+            with self.assertRaises(ValueError):
+                tr.translate("hello", "en", "zh-CN", engine="unknown")
+            mymemory.assert_not_called()
+            libre.assert_not_called()
+        broken = Path(scratch.name) / "truncated.argosmodel"
+        broken.write_bytes(b"bad")
+        with self.assertRaisesRegex(ValueError, "校验失败"):
+            offline.install("en_zh", archive=broken)
+        self.assertFalse(offline.installed("en_zh"))
 
 
 class TranslationUiTests(unittest.TestCase):
@@ -165,6 +218,26 @@ class TranslationUiTests(unittest.TestCase):
         self.assertFalse(v.output.toPlainText())
         self.assertTrue(v.run_btn.isEnabled())
         self.assertIn("取消", v.status.text())
+
+    def test_engine_switch_retains_source_and_clears_translation(self):
+        from core.config import CONFIG_PATH
+        v = self.view
+        v.input.setPlainText("今天好。")
+        v.output.setPlainText("previous")
+        self.addCleanup(v.engine.setCurrentIndex, v.engine.findData("mymemory"))
+        v.engine.setCurrentIndex(v.engine.findData("offline"))
+        self.assertFalse(v.output.toPlainText())
+        self.assertEqual(v.input.toPlainText(), "今天好。")
+        self.assertIn("本机", v.privacy.label.text())
+        with patch("core.offline_translation.translate_local", return_value=("Good day.", "zh-CN")) as local:
+            v.run_btn.click()
+            self.wait_for_job()
+            self.assertEqual(local.call_args.args[2], "en")
+        self.assertEqual(v.output.toPlainText(), "Good day.")
+        saved = json.loads(Path(CONFIG_PATH).read_text(encoding="utf-8"))
+        self.assertEqual(saved["translation_engine"], "offline")
+        self.assertEqual(saved["translation_target"], "en")
+        self.assertNotIn("今天好", str(saved))
 
 
 if __name__ == "__main__":

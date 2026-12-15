@@ -25,6 +25,11 @@ def _config_dir() -> str:
 CONFIG_PATH = os.path.join(_config_dir(), "settings.json")
 
 
+def _default_engine():
+    from core.offline_translation import installed
+    return "offline" if installed("en_zh") and installed("zh_en") else "mymemory"
+
+
 @dataclass
 class Settings:
     # 采集
@@ -84,6 +89,11 @@ class Settings:
     convert_keep_exif: bool = False
     recent_colors: list[str] = field(default_factory=list)
     recent_tools: list[str] = field(default_factory=list)
+    favorite_tools: list[str] = field(default_factory=list)
+    translation_engine: str = field(default_factory=_default_engine)
+    translation_source: str = "auto"
+    translation_target: str = "zh-CN"
+    libretranslate_url: str = "http://127.0.0.1:5000"
     # 状态记忆
     last_page: int = 0
     last_route: str = ""
@@ -102,6 +112,12 @@ class Settings:
             pass
 
     def clamp(self) -> None:
+        if not isinstance(self.favorite_tools, list):
+            self.favorite_tools = []
+        if self.translation_engine not in ("mymemory", "offline", "libre"):
+            self.translation_engine = "mymemory"
+        if not isinstance(self.libretranslate_url, str):
+            self.libretranslate_url = ""
         self.refresh_ms = max(500, min(10000, int(self.refresh_ms)))
         self.history_points = max(20, min(180, int(self.history_points)))
         self.auto_clean_threshold = max(60, min(99, int(self.auto_clean_threshold)))

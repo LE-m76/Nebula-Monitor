@@ -1,4 +1,4 @@
-"""实用工具：启动器磁贴网格（搜索 / 最近使用 / 分组）+ 按需创建的工具详细视图。
+"""实用工具：启动器磁贴网格（搜索 / 收藏 / 最近使用 / 分组）+ 按需创建的工具详细视图。
 
 - 列表：每个工具一块磁贴（彩色图标徽章、标题、一行说明、可选状态胶囊），整块可点击，
   支持键盘（Tab 聚焦、Enter / Space 打开）。
@@ -12,11 +12,12 @@ from __future__ import annotations
 import ctypes
 from importlib import import_module
 
-from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QKeySequence, QShortcut, QColor
+from PySide6.QtCore import QEvent, Qt, QTimer, Signal
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import QWidget, QVBoxLayout, QGridLayout, QHBoxLayout
 from qfluentwidgets import SearchLineEdit, StrongBodyLabel, FluentIcon as FIF
 
+from core.config import get_settings
 from ui.feature_base import FeaturePage
 from ui.common import notify
 from ui.tools.base import ToolTile, ToolHeader, StatePanel, caption
@@ -122,7 +123,10 @@ class UtilitiesPage(FeaturePage):
         self.current_panel = None
         self.open_tool_key = None
         self.catalog_scroll = 0
-        self.recent: list[str] = self._load_recent()
+        cfg = get_settings()
+        self.recent = self._known_keys(cfg.recent_tools)[:MAX_RECENT]
+        self.favorites = self._known_keys(cfg.favorite_tools)
+        self._return_focus = None
         self.hotkey = None
         self.clipboard_history = getattr(self.window(), "clipboard_history", None)
         self._left_page = False
@@ -136,7 +140,10 @@ class UtilitiesPage(FeaturePage):
 
         # 标题栏右侧：搜索
         self.search = SearchLineEdit()
-        self.search.setPlaceholderText("搜索工具")
+        self.search.setPlaceholderText("搜索工具或分组  Ctrl+F")
+        self.search.setAccessibleName("搜索工具或分组")
+        self.search.returnPressed.connect(self._open_first)
+        self.search.installEventFilter(self)
         self.search.setFixedWidth(260)
         self.search.textChanged.connect(self._filter)
         self.actions.insertWidget(0, self.search)
@@ -149,6 +156,8 @@ class UtilitiesPage(FeaturePage):
         self.vbox.addWidget(self.header)
 
         self.catalog = self._build_catalog()
+        self.find_shortcut = QShortcut(QKeySequence.Find, self, self._focus_search,
+                                       context=Qt.WidgetWithChildrenShortcut)
         QShortcut(QKeySequence(Qt.Key_Escape), self, self._on_escape,
                   context=Qt.WidgetWithChildrenShortcut)
         self.show_catalog()
@@ -158,6 +167,9 @@ class UtilitiesPage(FeaturePage):
     def _make_tile(self, key: str) -> ToolTile:
         _k, _g, title, icon, desc, _kw, _v = self.meta[key]
         tile = ToolTile(key, title, icon, desc, lambda k=key: self.open_tool(k))
+        tile.set_favorite(key in self.favorites)
+        tile.favoriteRequested.connect(self._toggle_favorite)
+        tile.installEventFilter(self)
         self.tiles_by_key.setdefault(key, []).append(tile)
         return tile
 
@@ -167,6 +179,9 @@ class UtilitiesPage(FeaturePage):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(22)
         self.tiles_by_key: dict[str, list[ToolTile]] = {}
+        self.favorite_section = _Section("我的收藏")
+        lay.addWidget(self.favorite_section)
+        self.favorite_tiles = {}
         self.recent_section = _Section("最近使用")
         lay.addWidget(self.recent_section)
         self.recent_tiles = {}
@@ -184,18 +199,19 @@ class UtilitiesPage(FeaturePage):
         self.no_match.hide()
         lay.addWidget(self.no_match)
         lay.addStretch(1)
-        self._sync_recent()
         return catalog
 
     def _columns(self) -> int:
-        w = self.viewport().width() - 64
+        margins = self.view.layout().contentsMargins()
+        w = self.viewport().width() - margins.left() - margins.right()
         return max(1, min(4, (w + 12) // (TILE_MIN + 12)))
 
     def _reflow(self) -> None:
         cols = self._columns()
-        for sec in (self.recent_section, *self.sections):
+        for sec in (self.favorite_section, self.recent_section, *self.sections):
             sec.reflow(cols)
         if self.search.text().strip():
+            self.favorite_section.hide()
             self.recent_section.hide()
 
     def resizeEvent(self, e) -> None:
@@ -203,67 +219,124 @@ class UtilitiesPage(FeaturePage):
         if self.current_panel is self.catalog and self._columns() != self.sections[0].cols:
             self._reflow()
 
-    def _sync_recent(self) -> None:
-        tiles = []
-        for key in self.recent[:MAX_RECENT]:
-            tile = self.recent_tiles.get(key)
-            if tile is None:
-                tile = self.recent_tiles[key] = self._make_tile(key)
-            tile.setProperty("match", True)
-            tiles.append(tile)
-        for key, tile in self.recent_tiles.items():
-            if tile not in tiles:
-                tile.setProperty("match", False)
-        self.recent_section.set_tiles(tiles + [t for t in self.recent_tiles.values() if t not in tiles])
+    def _known_keys(self, saved) -> list[str]:
+        if not isinstance(saved, list):
+            return []
+        return list(dict.fromkeys(k for k in saved if isinstance(k, str) and k in self.meta))
+
+    def _sync_shortcuts(self):
+        recent = [key for key in self.recent if key not in self.favorites]
+        for section, cache, keys in ((self.favorite_section, self.favorite_tiles, self.favorites),
+                                     (self.recent_section, self.recent_tiles, recent)):
+            for key in keys:
+                if key not in cache:
+                    cache[key] = self._make_tile(key)
+            section.set_tiles([cache[key] for key in keys])
         self._update_chips()
 
+    def _toggle_favorite(self, key):
+        if key in self.favorites:
+            self.favorites.remove(key)
+        else:
+            self.favorites.append(key)
+        cfg = get_settings()
+        cfg.favorite_tools = list(self.favorites)
+        cfg.save()
+        for tile in self.tiles_by_key[key]:
+            tile.set_favorite(key in self.favorites)
+        self._sync_shortcuts()
+        self._reflow()
+
+    def _focus_search(self):
+        self.verticalScrollBar().setValue(0)
+        self.search.setFocus()
+        self.search.selectAll()
+
+    def _first_match(self):
+        query = self.search.text().strip().casefold()
+        matches = [tile for section in self.sections for tile in section.tiles if tile.property("match")]
+        if not matches:
+            return None
+        if not query:
+            for section in (self.favorite_section, self.recent_section):
+                if section.tiles:
+                    return section.tiles[0]
+        return min(matches, key=lambda tile: (query != self.meta[tile.key][2].casefold() and query != tile.key,
+                                              query not in self.meta[tile.key][2].casefold()))
+
+    def _open_first(self):
+        tile = self._first_match()
+        if tile and self.search.text().strip():
+            self.open_tool(tile.key)
+
+    def _neighbor(self, origin, key):
+        # 分组最后一行可能不满，按实际显示的行列移动。
+        rows = []
+        columns = self._columns()
+        for section in (self.favorite_section, self.recent_section, *self.sections):
+            tiles = [tile for tile in section.tiles if tile.isVisible()]
+            rows.extend(tiles[i:i + columns] for i in range(0, len(tiles), columns))
+        for i, row in enumerate(rows):
+            if origin not in row:
+                continue
+            col = row.index(origin)
+            if key in (Qt.Key_Left, Qt.Key_Right):
+                col += 1 if key == Qt.Key_Right else -1
+                return row[col] if 0 <= col < len(row) else origin
+            i += 1 if key == Qt.Key_Down else -1
+            if i < 0:
+                return self.search
+            if i < len(rows):
+                return rows[i][min(col, len(rows[i]) - 1)]
+        return origin
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.KeyPress and event.modifiers() == Qt.NoModifier:
+            key = event.key()
+            target = None
+            if obj is self.search and key == Qt.Key_Down:
+                target = self._first_match()
+            elif isinstance(obj, ToolTile) and key in (Qt.Key_Up, Qt.Key_Down, Qt.Key_Left, Qt.Key_Right):
+                target = self._neighbor(obj, key)
+            if target:
+                target.setFocus(Qt.TabFocusReason)
+                self.ensureWidgetVisible(target)
+                return True
+        return super().eventFilter(obj, event)
+
     def _filter(self, text: str) -> None:
-        words = text.strip().lower().split()
+        words = text.casefold().split()
         any_match = False
         for sec in self.sections:
             for tile in sec.tiles:
                 _k, group, title, _i, desc, kw, _v = self.meta[tile.key]
-                hay = f"{title} {desc} {kw} {tile.key}".lower()
+                hay = f"{group} {title} {desc} {kw} {tile.key}".casefold()
                 ok = all(w in hay for w in words)
                 tile.setProperty("match", ok)
                 any_match |= ok
         self._reflow()
-        self.recent_section.setVisible(not words and bool(self.recent))
         self.no_match.setVisible(not any_match)
-
-    def _load_recent(self) -> list[str]:
-        try:
-            from core.config import get_settings, Settings
-            if "recent_tools" in Settings.__dataclass_fields__:  # type: ignore[attr-defined]
-                return [k for k in get_settings().recent_tools if k in dict.fromkeys(t[0] for t in TOOLS)]
-        except Exception:  # noqa: BLE001
-            pass
-        return []
+        self.verticalScrollBar().setValue(0)
 
     def _remember(self, key: str) -> None:
         self.recent = [key, *[k for k in self.recent if k != key]][:MAX_RECENT]
-        try:
-            from core.config import get_settings, Settings
-            if "recent_tools" in Settings.__dataclass_fields__:  # type: ignore[attr-defined]
-                cfg = get_settings()
-                cfg.recent_tools = list(self.recent)
-                cfg.save()
-        except Exception:  # noqa: BLE001
-            pass
+        cfg = get_settings()
+        cfg.recent_tools = list(self.recent)
+        cfg.save()
 
     # ------------------------------------------------------------ 状态胶囊
     def _chip(self, key: str) -> tuple[str, str]:
         if key == "awake" and self.awake.active:
             if not self.awake.total:
-                return "运行中 · 不限时", "amber"
-            return f"运行中 · {fmt_left_short(self.awake.remaining())}", "amber"
+                return "不限时", "amber"
+            return fmt_left_short(self.awake.remaining()), "amber"
         if key == "reminder" and self.reminder.active:
             if self.reminder.paused:
                 return "已暂停", "gray"
-            return f"进行中 · {fmt_left_short(self.reminder.remaining())}", "blue"
+            return fmt_left_short(self.reminder.remaining()), "blue"
         if key == "topmost" and self.hotkey is not None and self.hotkey.enabled:
             n = len(self.hotkey.targets)
-            return ("Ctrl+Alt+T 已启用" + (f" · {n} 个窗口" if n else "")), "green"
+            return (f"{n} 个窗口" if n else "已启用"), "green"
         if key == "floating":
             fl = getattr(self.window(), "floating", None)
             if fl is not None and fl.isVisible():
@@ -288,12 +361,15 @@ class UtilitiesPage(FeaturePage):
             if hasattr(win, "toggle_floating"):
                 win.toggle_floating()
             self._remember(key)
+            self._sync_shortcuts()
+            self._reflow()
             QTimer.singleShot(0, self._update_chips)
             return
         if key not in self.tools or key == self.open_tool_key:
             return
         if self.current_panel is self.catalog:
             self.catalog_scroll = self.verticalScrollBar().value()
+            self._return_focus = self.focusWidget()
         else:
             self._leave_current()
         _, title, icon, description, target = self.tools[key]
@@ -320,12 +396,20 @@ class UtilitiesPage(FeaturePage):
         self.open_tool_key = None
         self._set_catalog_chrome(True)
         if self.current_panel is not self.catalog:
-            self._sync_recent()
+            self._sync_shortcuts()
             self._show_panel(self.catalog)
             self._filter(self.search.text())
-            QTimer.singleShot(0, lambda: self.verticalScrollBar().setValue(self.catalog_scroll)
-                              if self.current_panel is self.catalog else None)
+            QTimer.singleShot(0, self._restore_catalog)
         self._update_chips()
+
+    def _restore_catalog(self) -> None:
+        if self.current_panel is not self.catalog:
+            return
+        self.verticalScrollBar().setValue(self.catalog_scroll)
+        focus, self._return_focus = self._return_focus, None
+        if (isinstance(focus, ToolTile) or focus is self.search) and focus.isVisible():
+            focus.setFocus(Qt.BacktabFocusReason)
+            self.ensureWidgetVisible(focus)
 
     def _leave_current(self) -> None:
         panel = self.current_panel
@@ -333,6 +417,7 @@ class UtilitiesPage(FeaturePage):
             panel.on_leave()
 
     def _set_catalog_chrome(self, catalog: bool) -> None:
+        self.find_shortcut.setEnabled(catalog)
         self.title_label.setVisible(catalog)
         self.subtitle_label.setVisible(catalog)
         for i in range(self.actions.count()):
@@ -359,6 +444,16 @@ class UtilitiesPage(FeaturePage):
 
     def showEvent(self, event):
         super().showEvent(event)
+        settings = get_settings()
+        favorites = self._known_keys(settings.favorite_tools)
+        recent = self._known_keys(settings.recent_tools)[:MAX_RECENT]
+        if favorites != self.favorites or recent != self.recent:
+            self.favorites, self.recent = favorites, recent
+            for key, tiles in self.tiles_by_key.items():
+                for tile in tiles:
+                    tile.set_favorite(key in self.favorites)
+            self._sync_shortcuts()
+            self._reflow()
         if self._left_page or self.current_panel is None:
             self._left_page = False
             self.show_catalog()

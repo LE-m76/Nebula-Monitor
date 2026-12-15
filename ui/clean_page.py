@@ -19,8 +19,8 @@ from PySide6.QtWidgets import (
 )
 from qfluentwidgets import (
     BodyLabel, CaptionLabel, StrongBodyLabel, CheckBox, PrimaryPushButton,
-    PushButton, MessageBox, ProgressBar, IndeterminateProgressBar, IconWidget,
-    InfoBarIcon, FluentIcon as FIF,
+    PushButton, MessageBox, ProgressBar, IndeterminateProgressBar, IndeterminateProgressRing, IconWidget,
+    InfoBarIcon, FluentIcon as FIF, TransparentPushButton, qconfig,
 )
 
 from core import sys_stats, disk_cleaner, memory_cleaner
@@ -59,6 +59,22 @@ def value_html(text: str, num_px: int = 20, unit_px: int = 12,
         html += f'<span style="font-size:{unit_px}px;">{gap}{unit}</span>'
     return html
 
+
+
+class _Spinner(IndeterminateProgressRing):
+    """小号转圈，保留 start()/stop() 接口，停止时不占用动画。"""
+
+    def __init__(self):
+        super().__init__(start=False)
+        self.setFixedSize(20, 20)
+        self.setStrokeWidth(3)
+
+    def start(self):  # noqa: D401
+        self.setVisible(True)
+        super().start()
+
+    def stop(self):
+        super().stop()
 
 class ValueLabel(BodyLabel):
     """显示「大数字 + 小单位」的富文本标签。"""
@@ -202,10 +218,10 @@ class _TargetRow(QWidget):
         texts.setSpacing(1)
         title_row = QHBoxLayout()
         title_row.setSpacing(8)
-        self.name = BodyLabel(target.label)
+        self.name = ElidedBody(target.label)
         title_row.addWidget(self.name)
         muted_caption = CaptionLabel(target.category)
-        muted_caption.setTextColor(QColor(theme.TEXT_FAINT))
+        muted_caption.setTextColor(MUTED_LIGHT, MUTED_DARK)
         title_row.addWidget(muted_caption, 0, Qt.AlignVCenter)
         if getattr(target, "risk", "") == "caution":
             title_row.addWidget(StatusPill("需注意", "amber"), 0, Qt.AlignVCenter)
@@ -311,6 +327,7 @@ class CleanPage(BasePage):
         self._targets_scanned = False
         self._scanning = False
         self._stop_scan = Event()
+        self._closing = False
         self._cleaning = False
         self._disk_rows: list[_DiskRow] = []
         self._is_admin = memory_cleaner.is_admin()
@@ -319,6 +336,7 @@ class CleanPage(BasePage):
         self.cols.setSpacing(16)
         left = QVBoxLayout()
         left.setSpacing(16)
+        left.setContentsMargins(0, 0, 0, 0)
         left.addWidget(self._build_memory_card())
         left.addWidget(self._build_disk_card())
         left.addStretch(1)
@@ -424,9 +442,9 @@ class CleanPage(BasePage):
         return card
 
     def _build_disk_card(self) -> Card:
-        card = Card("磁盘清理", "仅清理可再生的临时与缓存文件", icon=FIF.DELETE)
+        card = Card("磁盘清理", "扫描后选择清理项", icon=FIF.DELETE)
         self.scan_btn = PushButton(FIF.SYNC, "重新扫描")
-        self.scan_btn.clicked.connect(self.scan)
+        self.scan_btn.clicked.connect(self._scan_or_cancel)
         card.head_right.addWidget(self.scan_btn)
 
         probe = BodyLabel()
@@ -441,10 +459,14 @@ class CleanPage(BasePage):
         header = QHBoxLayout()
         header.setContentsMargins(4, 0, 4, 0)
         header.setSpacing(12)
-        self.master = CheckBox("全选")
+        self.master = CheckBox("全选常规项")
+        self.master.setToolTip("全选或取消常规项目。不可恢复项须逐一勾选。")
         self.master.setTristate(True)
         self.master.clicked.connect(self._toggle_all)
         header.addWidget(self.master)
+        self.safe_btn = TransparentPushButton("只选安全项")
+        self.safe_btn.clicked.connect(self._select_safe)
+        header.addWidget(self.safe_btn)
         header.addStretch(1)
         for text, w in (("大小", self._size_w), ("文件数", self._count_w),
                         ("占比", self._bar_w)):
@@ -463,11 +485,15 @@ class CleanPage(BasePage):
         ll = QVBoxLayout(self.loading)
         ll.setContentsMargins(0, 18, 0, 18)
         ll.setSpacing(10)
-        self.loading_bar = IndeterminateProgressBar(start=False)
-        ll.addWidget(self.loading_bar)
+        spin_row = QHBoxLayout()
+        spin_row.setSpacing(10)
+        spin_row.addStretch(1)
+        self.loading_bar = _Spinner()
+        spin_row.addWidget(self.loading_bar)
         self.loading_text = muted(CaptionLabel("正在扫描临时文件与缓存…"))
-        self.loading_text.setAlignment(Qt.AlignCenter)
-        ll.addWidget(self.loading_text)
+        spin_row.addWidget(self.loading_text)
+        spin_row.addStretch(1)
+        ll.addLayout(spin_row)
         card.body.addWidget(self.loading)
 
         self.rows_w = QWidget()
@@ -491,8 +517,8 @@ class CleanPage(BasePage):
         # 清理结果条（保留到下一次清理，方便回看释放了多少）
         self.result_w = QFrame()
         self.result_w.setObjectName("cleanResult")
-        self.result_w.setStyleSheet(
-            f"#cleanResult {{ background: {theme.color('GREEN_SOFT')}; border-radius: 8px; }}")
+        self._result_warning = False
+        qconfig.themeChanged.connect(self._style_result)
         rl = QHBoxLayout(self.result_w)
         rl.setContentsMargins(12, 10, 12, 10)
         rl.setSpacing(10)
@@ -515,6 +541,7 @@ class CleanPage(BasePage):
         sums = QVBoxLayout()
         sums.setSpacing(1)
         self.summary = BodyLabel("")
+        self.summary.setWordWrap(True)
         self.summary.setTextFormat(Qt.RichText)
         sums.addWidget(self.summary)
         self.skip_hint = muted(ElidedCaption("被占用或无权限的文件会自动跳过"))
@@ -535,11 +562,11 @@ class CleanPage(BasePage):
         card = Card("安全说明", icon=FIF.INFO)
         card.body.setSpacing(10)
         for text in (
-            "只删可再生的临时与缓存文件",
+            "「只选安全项」会排除需注意和不可恢复的项目",
             "不碰桌面、文档、下载等个人目录",
             "清理过程不改注册表与系统策略",
             "被占用的文件自动跳过，不强删",
-            "回收站需单独勾选，清空不可恢复",
+            "回收站和旧版 Windows 备份需单独勾选，清理后无法恢复",
         ):
             row = QHBoxLayout()
             row.setSpacing(8)
@@ -694,16 +721,27 @@ class CleanPage(BasePage):
             self.loading_bar.stop()
 
     def shutdown(self) -> None:
+        self._closing = True
         self._stop_scan.set()
 
+    def _scan_or_cancel(self) -> None:
+        if self._scanning:
+            self._stop_scan.set()
+            self.scan_btn.setText("正在停止…")
+            self.scan_btn.setEnabled(False)
+        else:
+            self.scan()
+
     def scan(self) -> None:
-        if self._scanning or self._cleaning or self._stop_scan.is_set():
+        if self._busy() or self._closing:
             return
+        self._stop_scan.clear()
         self._scanned = True
         self._scanning = True
         self._remember_checks()
-        self.scan_btn.setEnabled(False)
-        self.scan_btn.setText("扫描中…")
+        self.scan_btn.setEnabled(True)
+        self.scan_btn.setText("停止扫描")
+        self.scan_btn.setIcon(FIF.CANCEL)
         self._set_loading(True)
         self._update_buttons()
         w = TaskWorker(disk_cleaner.scan, with_progress=True, cancel=self._stop_scan)
@@ -712,15 +750,23 @@ class CleanPage(BasePage):
         w.failed.connect(self._scan_failed)
         self._start(w)
 
-    def _scan_failed(self, msg: str) -> None:
-        if self._stop_scan.is_set():
-            return
+    def _end_scan(self) -> bool:
         self._scanning = False
         self.scan_btn.setEnabled(True)
         self.scan_btn.setText("重新扫描")
+        self.scan_btn.setIcon(FIF.SYNC)
         self._set_loading(False)
-        notify(self, "error", "扫描失败", msg)
-        self._update_buttons()
+        if self._stop_scan.is_set():
+            if not self._closing:
+                self._update_summary()
+                notify(self, "info", "已停止扫描", "保留上次扫描结果" if self._rows else "可随时重新扫描")
+            return False
+        return True
+
+    def _scan_failed(self, msg: str) -> None:
+        if self._end_scan():
+            notify(self, "error", "扫描失败", msg)
+            self._update_summary()
 
     def _remember_checks(self) -> None:
         for r in self._rows:
@@ -728,9 +774,8 @@ class CleanPage(BasePage):
                 self._check_state[r.target.key] = r.check.isChecked()
 
     def _apply_scan(self, targets) -> None:
-        self._scanning = False
-        self.scan_btn.setEnabled(True)
-        self.scan_btn.setText("重新扫描")
+        if not self._end_scan():
+            return
         for r in self._rows:
             self.rows_box.removeWidget(r)
             r.deleteLater()
@@ -756,7 +801,6 @@ class CleanPage(BasePage):
             row.check.blockSignals(False)
             self.rows_box.addWidget(row)
             self._rows.append(row)
-        self._set_loading(False)
         self._update_summary()
 
     def _selected(self) -> list[disk_cleaner.CleanTarget]:
@@ -766,8 +810,18 @@ class CleanPage(BasePage):
     def _on_check_changed(self) -> None:
         self._update_summary()
 
+    def _regular_rows(self):
+        return [r for r in self._rows if r.check.isEnabled() and not r.target.irreversible]
+
+    def _select_safe(self) -> None:
+        for row in self._rows:
+            row.check.blockSignals(True)
+            row.check.setChecked(row.check.isEnabled() and row.target.risk == disk_cleaner.SAFE)
+            row.check.blockSignals(False)
+        self._update_summary()
+
     def _toggle_all(self) -> None:
-        enabled = [r for r in self._rows if r.check.isEnabled()]
+        enabled = self._regular_rows()
         want = not all(r.check.isChecked() for r in enabled) if enabled else False
         for r in enabled:
             r.check.blockSignals(True)
@@ -777,14 +831,13 @@ class CleanPage(BasePage):
 
     def _update_summary(self) -> None:
         sel = self._selected()
-        enabled = [r for r in self._rows if r.check.isEnabled()]
+        enabled = self._regular_rows()
         n_on = sum(1 for r in enabled if r.check.isChecked())
         state = (Qt.Unchecked if n_on == 0 else
                  Qt.Checked if n_on == len(enabled) else Qt.PartiallyChecked)
         self.master.blockSignals(True)
         self.master.setCheckState(state)
         self.master.blockSignals(False)
-        self.master.setEnabled(bool(enabled) and not self._busy())
 
         if not self._rows:
             self.summary.setText("没有可清理的项目" if self._targets_scanned else "尚未扫描")
@@ -801,6 +854,8 @@ class CleanPage(BasePage):
         return self._scanning or self._cleaning
 
     def _update_buttons(self) -> None:
+        self.master.setEnabled(bool(self._regular_rows()) and not self._busy())
+        self.safe_btn.setEnabled(any(r.check.isEnabled() for r in self._rows) and not self._busy())
         self.clean_btn.setEnabled(bool(self._selected()) and not self._busy())
 
     def _clean_disk(self) -> None:
@@ -810,7 +865,7 @@ class CleanPage(BasePage):
         total = sys_stats.fmt_bytes(sum(t.size_bytes for t in selected))
         names = "、".join(t.label for t in selected)
         content = (f"将清理 {len(selected)} 项（{names}），预计释放约 {total}。\n"
-                   "只删除临时与缓存文件，被占用或无权限的文件会自动跳过。")
+                   "被占用或无权限的文件会自动跳过。")
         if any(t.irreversible for t in selected):
             content += ("\n\n注意：已勾选「回收站 / 旧版本 Windows 备份」：其中的文件将被永久删除，"
                         "无法恢复。")
@@ -832,7 +887,7 @@ class CleanPage(BasePage):
         self.prog_bar.setValue(0)
         self.prog_text.set_full_text("正在准备…")
         self.prog_w.show()
-        self._update_summary()
+        self._update_buttons()
 
         w = TaskWorker(disk_cleaner.clean_targets, selected, with_progress=True)
         w.progress.connect(self._on_clean_progress)
@@ -859,6 +914,10 @@ class CleanPage(BasePage):
         self.scan_btn.setEnabled(True)
         self.scan()
 
+    def _style_result(self) -> None:
+        color = theme.color("AMBER_SOFT" if self._result_warning else "GREEN_SOFT")
+        self.result_w.setStyleSheet(f"#cleanResult {{ background: {color}; border-radius: 8px; }}")
+
     def _on_clean_done(self, result: dict) -> None:
         freed = sys_stats.fmt_bytes(result.get("freed_bytes", 0))
         removed_n = result.get("removed_files", 0)
@@ -871,11 +930,15 @@ class CleanPage(BasePage):
         if skipped_n:
             sub += f" · 跳过 {skipped_n} 项（被占用或无权限）"
         errors = result.get("errors") or []
+        self._result_warning = bool(errors or skipped_n)
+        self._style_result()
+        self.result_icon.setIcon(FIF.INFO if self._result_warning else FIF.COMPLETED)
         if errors:
             sub += f" · {errors[0]}"
         self.result_sub.set_full_text(sub)
         self.result_w.show()
-        notify(self, "success", "磁盘清理完成", text, duration=4000)
+        notify(self, "warning" if self._result_warning else "success",
+               "部分项目未清理" if self._result_warning else "磁盘清理完成", text, duration=4000)
         self._finish_clean()
 
     def _on_clean_failed(self, msg: str) -> None:

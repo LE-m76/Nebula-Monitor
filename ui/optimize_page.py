@@ -22,7 +22,7 @@ from threading import Event
 from PySide6.QtCore import Qt, QPointF, QRectF, QTimer, Signal, QSize
 from PySide6.QtGui import QColor, QPainter, QPen, QFont, QFontMetricsF
 from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QSizePolicy,
+    QApplication, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QSizePolicy,
 )
 from qfluentwidgets import (
     BodyLabel, CaptionLabel, StrongBodyLabel, SubtitleLabel, PrimaryPushButton,
@@ -623,7 +623,7 @@ def _section(text: str) -> QWidget:
 class OptimizePage(BasePage):
     def __init__(self, parent=None):
         super().__init__("optimizePage", "系统优化",
-                         "评估系统状态，一键执行安全优化，并管理电源计划与系统设置", parent)
+                         "评估系统状态，选择优化项目并管理电源计划", parent)
         self.cfg = get_settings()
         self._workers: list[TaskWorker] = []
         self._tiles: dict[str, _TaskTile] = {}
@@ -647,6 +647,10 @@ class OptimizePage(BasePage):
         self._probe_busy = False
         self._done_steps = 0
         self._total_steps = 0
+        self.refresh_btn = PushButton(FIF.SYNC, "重新评估")
+        self.refresh_btn.setToolTip("重新读取启动项、临时文件、电源计划和系统策略")
+        self.refresh_btn.clicked.connect(self._refresh_snapshot)
+        self.actions.addWidget(self.refresh_btn)
 
         self.vbox.addWidget(self._build_hero())
         self.vbox.addWidget(self._build_run_card())
@@ -728,7 +732,7 @@ class OptimizePage(BasePage):
 
     # ------------------------------------------------------------ 构建：一键优化
     def _build_run_card(self) -> Card:
-        card = Card("一键优化", "全部为可逆的安全操作，点击卡片选择项目", icon=FIF.SPEED_HIGH)
+        card = Card("一键优化", "点击卡片选择项目", icon=FIF.SPEED_HIGH)
         self.run_card = card
         self.sel_label = muted(CaptionLabel(""))
         card.head_right.addWidget(self.sel_label, 0, Qt.AlignVCenter)
@@ -766,8 +770,12 @@ class OptimizePage(BasePage):
         self.log_count = muted(CaptionLabel(""))
         log_head.addWidget(self.log_count)
         log_head.addStretch(1)
+        self.log_copy = TransparentPushButton(FIF.COPY, "复制日志")
+        self.log_copy.clicked.connect(self._copy_log)
+        log_head.addWidget(self.log_copy)
         self.log_clear = TransparentToolButton(FIF.DELETE)
         self.log_clear.setToolTip("清空日志")
+        self.log_clear.setAccessibleName("清空日志")
         self.log_clear.clicked.connect(self._clear_log)
         log_head.addWidget(self.log_clear)
         card.body.addLayout(log_head)
@@ -907,10 +915,10 @@ class OptimizePage(BasePage):
         # 用本页宽度而不是 viewport：滚动区在初次布局时 viewport 可能还是 0
         w = max(self.width(), self.viewport().width()) - 64
         mode = (
-            4 if w >= 1080 else (3 if w >= 820 else 2),   # 任务列数
+            4 if w >= 960 else 2,                         # 四项任务避免单卡落在第三行
             w >= 960,                                      # 电源 / 系统设置并排
             5 if w >= 1180 else (3 if w >= 760 else 2),    # 工具列数
-            4 if w >= 820 else 2,                          # 指标列数
+            4 if w >= 890 else 2,                          # 指标列数
         )
         if mode == self._layout_mode and not force:
             return
@@ -935,7 +943,6 @@ class OptimizePage(BasePage):
         for c in range(metric_cols):
             self.metric_grid.setColumnStretch(c, 1)
             self.metric_grid.setColumnMinimumWidth(c, 96)
-        self.metric_grid.setColumnStretch(metric_cols, 1)
         for wdg in (self.power_card, self.system_card):
             self.mid_grid.removeWidget(wdg)
         self.mid_grid.setColumnStretch(0, 0)
@@ -1011,17 +1018,38 @@ class OptimizePage(BasePage):
             notify(self, "error", "无法打开设置", f"{exc.__class__.__name__}")
 
     # ------------------------------------------------------------ 健康概览
+    def _refresh_snapshot(self) -> None:
+        self._run_probe()
+        self._scan_temp()
+        self._load_plan()
+
+    def _sync_refresh(self) -> None:
+        reading = self._probe_busy or self._temp_scanning or self._plan_busy
+        self.refresh_btn.setEnabled(not (reading or self._running or self._policy_busy
+                                         or self._autostart_busy()))
+        self.refresh_btn.setText("评估中…" if reading else "重新评估")
+
     def _run_probe(self) -> None:
         if self._probe_busy:
             return
         self._probe_busy = True
+        self._sync_refresh()
         w = TaskWorker(_probe)
         w.done.connect(self._on_probe)
-        w.failed.connect(lambda _m: setattr(self, "_probe_busy", False))
+        w.failed.connect(self._probe_failed)
         self._start(w)
+
+    def _probe_failed(self, message: str) -> None:
+        self._probe_busy = False
+        self._startup = None
+        self.m_start.set("—", "", "读取失败")
+        self._sync_refresh()
+        self._refresh_health()
+        notify(self, "warning", "无法读取部分系统状态", message)
 
     def _on_probe(self, r: dict) -> None:
         self._probe_busy = False
+        self._sync_refresh()
         # 开机自启
         if not self._autostart_busy():
             self.auto_switch.blockSignals(True)
@@ -1035,6 +1063,7 @@ class OptimizePage(BasePage):
             color = "AMBER" if en > 8 else "TEXT"
             self.m_start.set(str(en), "项", f"已启用 · 共 {total} 项", color)
         else:
+            self._startup = None
             self.m_start.set("—", "", "无法读取")
         # 上次优化
         if not self._running:
@@ -1062,6 +1091,7 @@ class OptimizePage(BasePage):
         if self._temp_scanning or self._stop_scan.is_set():
             return
         self._temp_scanning = True
+        self._sync_refresh()
         if self._temp_bytes is None:
             self.m_temp.set("…", "", "正在扫描")
         w = TaskWorker(optimizer.temp_size, cancel=self._stop_scan)
@@ -1071,10 +1101,13 @@ class OptimizePage(BasePage):
 
     def _on_temp(self, size) -> None:
         self._temp_scanning = False
+        self._sync_refresh()
         self._temp_scanned_at = time.monotonic()
         if size is None:
+            self._temp_bytes = None
             self.m_temp.set("—", "", "扫描失败")
             self._tiles["temp"].set_estimate("预计释放：未知")
+            self._refresh_health()
             return
         self._temp_bytes = int(size)
         num, unit = _split(sys_stats.fmt_bytes(self._temp_bytes))
@@ -1113,6 +1146,7 @@ class OptimizePage(BasePage):
 
     def _set_plan_busy(self, busy: bool, hint: str = "") -> None:
         self._plan_busy = busy
+        self._sync_refresh()
         for t in self._plan_tiles.values():
             t.setEnabled(not busy)
         if hint:
@@ -1161,10 +1195,12 @@ class OptimizePage(BasePage):
         w.done.connect(lambda r, on=on: self._on_autostart_done(on, r))
         w.failed.connect(lambda _m, on=on: self._on_autostart_done(on, (False, not on)))
         self._auto_worker = w
+        self._sync_refresh()
         self._start(w)
 
     def _on_autostart_done(self, on: bool, result) -> None:
         self._auto_worker = None
+        self._sync_refresh()
         ok, actual = result
         self.auto_switch.blockSignals(True)
         self.auto_switch.setChecked(bool(actual))
@@ -1237,6 +1273,7 @@ class OptimizePage(BasePage):
         if not dialog.exec():
             return
         self._policy_busy = True
+        self._sync_refresh()
         self.policy_btn.setEnabled(False)
         self.policy_btn.setText("正在应用…")
         w = TaskWorker(update_policy.set_automatic_updates_blocked, not blocked)
@@ -1246,6 +1283,7 @@ class OptimizePage(BasePage):
 
     def _on_policy_set(self, was_blocked: bool, state, error) -> None:
         self._policy_busy = False
+        self._sync_refresh()
         if error:
             notify(self, "error", "无法更改 Windows 更新策略", error, duration=5000)
             self._run_probe()
@@ -1275,9 +1313,15 @@ class OptimizePage(BasePage):
         self._log_lines = 0
         self._update_log_head()
 
+    def _copy_log(self) -> None:
+        if self._log_lines:
+            QApplication.clipboard().setText(self.log.toPlainText())
+            notify(self, "success", "已复制执行日志", f"共 {self._log_lines} 行")
+
     def _update_log_head(self) -> None:
         self.log_count.setText(f"{self._log_lines} 行" if self._log_lines else "暂无记录")
-        self.log_clear.setEnabled(self._log_lines > 0)
+        self.log_copy.setEnabled(self._log_lines > 0)
+        self.log_clear.setEnabled(self._log_lines > 0 and not self._running)
 
     # ------------------------------------------------------------ 一键优化
     def _toggle_task(self, tile: _TaskTile) -> None:
@@ -1304,6 +1348,7 @@ class OptimizePage(BasePage):
             notify(self, "warning", "提示", "请至少选择一项")
             return
         self._running = True
+        self._sync_refresh()
         self._t0 = time.monotonic()
         self._total_steps = sum(tasks.values())
         self._done_steps = 0
@@ -1344,6 +1389,7 @@ class OptimizePage(BasePage):
 
     def _finish(self) -> None:
         self._running = False
+        self._sync_refresh()
         for t in self._tiles.values():
             t.setEnabled(True)
         self.run_btn.setText("立即优化")

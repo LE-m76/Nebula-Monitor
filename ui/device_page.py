@@ -286,6 +286,7 @@ class DeviceCard(CardWidget):
         super().__init__(parent)
         self.row = row
         self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.StrongFocus)
         self.setFixedHeight(136)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(18, 18, 16, 16)
@@ -297,11 +298,13 @@ class DeviceCard(CardWidget):
         col = QVBoxLayout()
         col.setSpacing(2)
         self.name = ElidedStrongLabel("")
+        self.name.setTextFormat(Qt.PlainText)
         f = self.name.font()
         f.setPixelSize(15)
         self.name.setFont(f)
         col.addWidget(self.name)
         self.kind = ElidedCaptionLabel("")
+        self.kind.setTextFormat(Qt.PlainText)
         self.kind.setTextColor(QColor("#5B6779"), QColor("#AAB4C3"))
         col.addWidget(self.kind)
         col.addStretch(1)
@@ -333,7 +336,18 @@ class DeviceCard(CardWidget):
         self.battery.set_level(row.get("battery"))
         self.transport.set_state(transport_text(row), "blue" if is_le(row) else "gray")
         self.state.set_state(*connection_badge(row))
+        battery = row.get("battery")
+        level = f"电量 {battery}%" if battery is not None else "电量未知"
+        self.setAccessibleName(f"{name}，{connection_badge(row)[0]}，{level}，查看详情")
         self.setToolTip(f"{name}\n点击查看详情")
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
+            event.accept()
+            if not event.isAutoRepeat():
+                self.clicked.emit()
+            return
+        super().keyPressEvent(event)
 
 
 class StatePanel(Card):
@@ -454,6 +468,8 @@ class DevicePage(FeaturePage):
         self.summary = SubtitleLabel("正在查询蓝牙设备…")
         col.addWidget(self.summary)
         self.sub = CaptionLabel("首次查询可能需要 30 秒左右")
+        self.sub.setWordWrap(True)
+        self.summary.setWordWrap(True)
         self.sub.setTextColor(QColor("#5B6779"), QColor("#AAB4C3"))
         col.addWidget(self.sub)
         row.addLayout(col, 1)
@@ -567,6 +583,11 @@ class DevicePage(FeaturePage):
         self.rows = [{**row, "seen_at": seen_at} for row in rows]
         self.sub.setText(f"上次刷新 {seen_at} · 页面打开时每 30 秒自动刷新")
         if not self.rows:
+            self.grid.set_widgets([])
+            for stale in self._cards.values():
+                stale.hide()
+                stale.deleteLater()
+            self._cards.clear()
             self.low_pill.hide()
             self.panel.glyph.set_category("other")
             self._render_empty()
@@ -640,6 +661,7 @@ class DevicePage(FeaturePage):
         col = QVBoxLayout()
         col.setSpacing(2)
         title = SubtitleLabel(row.get("name") or "未命名设备")
+        title.setTextFormat(Qt.PlainText)
         title.setWordWrap(True)
         col.addWidget(title)
         cat = CATEGORIES.get(row.get("category") or "other", CATEGORIES["other"])[0]

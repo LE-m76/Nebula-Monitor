@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
     QStyleOptionViewItem,
 )
 from qfluentwidgets import (
-    SimpleCardWidget, CaptionLabel, IconWidget,
+    SimpleCardWidget, CaptionLabel, IconWidget, TransparentPushButton, isDarkTheme,
     SearchLineEdit, SegmentedWidget, PushButton, TableView, RoundMenu, Action,
     MessageBox, IndeterminateProgressRing, FluentIcon as FIF,
 )
@@ -172,9 +172,11 @@ class _ProcDelegate(TableItemDelegate):
 
     BAR_W = 64
 
-    def __init__(self, parent, icon_for):
+    def __init__(self, parent, icon_for, fallback=None):
         super().__init__(parent)
         self._icon_for = icon_for
+        self._fallback = fallback          # 无路径 / 取不到图标时的占位图标（按主题着色）
+        self._themed: dict[bool, QIcon] = {}
         self._font = num_font(13)
         self._name_font = ui_font(13)
         self._path_font = ui_font(12)
@@ -198,7 +200,14 @@ class _ProcDelegate(TableItemDelegate):
         r = QRectF(option.rect)
         painter.save()
         x = r.left() + 16
-        if isinstance(icon, QIcon) and not icon.isNull():
+        if self._fallback is not None and icon is self._fallback:
+            # 通用程序图标：按主题取弱化色，尺寸略小，与真实程序图标的视觉重量一致
+            dark = isDarkTheme()
+            themed = self._themed.get(dark)
+            if themed is None:
+                themed = self._themed[dark] = FIF.APPLICATION.icon(color=resolve_color("TEXT_FAINT"))
+            themed.paint(painter, int(x + 2), int(r.center().y() - 8), 16, 16)
+        elif isinstance(icon, QIcon) and not icon.isNull():
             icon.paint(painter, int(x), int(r.center().y() - 10), 20, 20)
         x += 30
         painter.setFont(self._name_font)
@@ -239,6 +248,16 @@ class _ProcDelegate(TableItemDelegate):
         th = 6.0
         y = r.center().y() - th / 2
         bar = QRectF(r.left(), y, self.BAR_W, th)
+        idle = value < 0.05 if col == COL_CPU else value < 0.01
+        if idle:
+            # 几乎为 0：不画空轨道，数值弱化，整列不会被一排空条占满
+            painter.setFont(self._font)
+            painter.setPen(resolve_color("TEXT_FAINT"))
+            painter.drawText(QRectF(bar.right() + 8, option.rect.top(),
+                                    r.right() - bar.right() - 8, option.rect.height()),
+                             Qt.AlignRight | Qt.AlignVCenter, text)
+            painter.restore()
+            return
         painter.setPen(Qt.NoPen)
         painter.setBrush(resolve_color("TRACK"))
         painter.drawRoundedRect(bar, th / 2, th / 2)
@@ -359,13 +378,28 @@ class _Overlay(QWidget):
 class ProcessPage(BasePage):
     REFRESH_MS = 2500
     TRAFFIC_MS = 2000
-    SUBTITLE = "查看正在运行的进程，右键可结束进程或打开文件位置"
+    TITLE = "进程管理"
+    SUBTITLE = "双击查看详情，Ctrl+C 复制选中行，右键查看更多操作"
+    TRAFFIC_TITLE = "进程网速"
+    TRAFFIC_SUBTITLE = "按进程统计 TCP / UDP 收发（含本机回环），离开页面即停止统计"
 
     def __init__(self, parent=None):
-        super().__init__("processPage", "进程管理", self.SUBTITLE, parent)
+        super().__init__("processPage", self.TITLE, self.SUBTITLE, parent)
         self.traffic_btn = PushButton(FIF.WIFI, "进程网速")
         self.traffic_btn.clicked.connect(self._toggle_traffic)
         self.actions.addWidget(self.traffic_btn)
+        # 进程网速是进程页的子视图：标题上方放「← 返回进程列表」，与工具详情页头一致
+        self.back_btn = TransparentPushButton(FIF.LEFT_ARROW, "返回进程列表")
+        self.back_btn.setToolTip("返回进程列表（Esc）")
+        self.back_btn.clicked.connect(self._leave_traffic)
+        self.back_btn.hide()
+        back_row = QHBoxLayout()
+        back_row.setContentsMargins(0, 0, 0, 0)
+        back_row.addWidget(self.back_btn)
+        back_row.addStretch(1)
+        self.view.layout().insertLayout(0, back_row)
+        QShortcut(QKeySequence(Qt.Key_Escape), self, self._leave_traffic,
+                  context=Qt.WidgetWithChildrenShortcut)
         self._session: TrafficSession | None = None
         self._traffic: Snapshot | None = None
         self._refresh_pending = False
@@ -377,6 +411,7 @@ class ProcessPage(BasePage):
         self._sys_cpu: float | None = None
         self._sys_mem = None
         self._sort = "memory"
+        self._linked_pid = None
         self._worker: TaskWorker | None = None
         self._loaded = False
         self._program_count = 0
@@ -465,7 +500,7 @@ class ProcessPage(BasePage):
         self.table = t
         self._model = _ProcessModel(t)
         t.setModel(self._model)
-        t.setItemDelegate(_ProcDelegate(t, self._icon_for))
+        t.setItemDelegate(_ProcDelegate(t, self._icon_for, self._fallback_icon))
         t.verticalHeader().hide()
         t.verticalHeader().setDefaultSectionSize(40)
         t.setBorderVisible(True)
@@ -485,6 +520,8 @@ class ProcessPage(BasePage):
         h.setMinimumHeight(38)
         t.setContextMenuPolicy(Qt.CustomContextMenu)
         t.customContextMenuRequested.connect(self._show_menu)
+        t.activated.connect(lambda index: self._details(index.siblingAtColumn(COL_PID).data(ROLE_PID)))
+        QShortcut(QKeySequence.Copy, t, self._copy_selected, context=Qt.WidgetWithChildrenShortcut)
         t.setMinimumHeight(360)
         grid.addWidget(t, 0, 0)
 
@@ -520,6 +557,10 @@ class ProcessPage(BasePage):
         else:
             self.refresh()
 
+    def _leave_traffic(self):
+        if self._session is not None:
+            self._toggle_traffic()
+
     def _close_traffic(self):
         if self._session is None:
             return
@@ -545,14 +586,22 @@ class ProcessPage(BasePage):
                 self.c_count.set_heading("进程总数", FIF.APPLICATION, "个")
                 self.c_cpu.set_heading("总 CPU 占用", FIF.SPEED_HIGH, "%")
                 self.c_mem.set_heading("总内存占用", FIF.TILES, "GB")
-        self.traffic_btn.setText("返回进程" if enabled else "进程网速")
+                for card in (self.c_count, self.c_cpu, self.c_mem):
+                    card.value.set_color("TEXT")
+        self.traffic_btn.setVisible(not enabled)
+        if self.back_btn.isVisibleTo(self) != enabled:
+            self.back_btn.setVisible(enabled)
+            QTimer.singleShot(0, self, self._fit_table)   # 返回按钮改变了页头高度，重新让表格贴底
+        title = self.TRAFFIC_TITLE if enabled else self.TITLE
+        if self.title_label.text() != title:
+            self.title_label.setText(title)
         self.seg.setVisible(not enabled)
         self.traffic_seg.setVisible(rates)
         self.sort_label.setVisible(not fallback)
         self.interval_label.setText(f"·　每 {(self.TRAFFIC_MS if rates else self.REFRESH_MS) / 1000:g} 秒刷新")
         subtitle = self.SUBTITLE
         if enabled:
-            subtitle = snapshot.note or "TCP / UDP 含本机回环，排行仅列运行中的进程，离开页面结束统计"
+            subtitle = snapshot.note or self.TRAFFIC_SUBTITLE
         self.subtitle_label.setText(subtitle)
 
     def _traffic_sort_changed(self):
@@ -561,11 +610,15 @@ class ProcessPage(BasePage):
 
     def _traffic_summary(self):
         if self._traffic.warming:
-            for card in (self.c_count, self.c_cpu, self.c_mem):
-                card.value.set_value("—", "")
+            # 首轮采样前用淡色 0 占位，数值位置与有数据时一致
+            for card, unit in ((self.c_count, "B"), (self.c_cpu, "B/s"), (self.c_mem, "B/s")):
+                card.value.set_value("0", unit)
+                card.value.set_color("TEXT_FAINT")
                 card.sub.setText("")
             self.c_count.sub.setText("正在等待首轮网络数据…")
             return
+        for card in (self.c_count, self.c_cpu, self.c_mem):
+            card.value.set_color("TEXT")
         total = self._traffic.totals
         self.c_count.value.set_value(*fmt_bytes(total.total).split())
         self.c_count.sub.setText(f"{len(self._traffic.rates)} 个进程有流量")
@@ -681,7 +734,15 @@ class ProcessPage(BasePage):
         self.search.setFocus()
         self.search.selectAll()
 
+    def show_pid(self, pid: str) -> None:
+        """从网络连接定位时仅显示该 PID，用户继续输入后恢复模糊搜索。"""
+        self.search.setText(pid)
+        self._linked_pid = pid
+        self._apply_filter()
+        self._focus_search()
+
     def _queue_filter(self, text: str) -> None:
+        self._linked_pid = None
         if not self.isVisible():
             return
         if text:
@@ -704,7 +765,9 @@ class ProcessPage(BasePage):
     def _sorted_filtered(self) -> list:
         kw = self.search.text().strip().casefold()
         rows = self._rows
-        if kw:
+        if kw and kw == self._linked_pid:
+            rows = [r for r in rows if str(r.pid) == kw]
+        elif kw:
             rows = [r for r in rows if kw in r.name.casefold() or kw in str(r.pid)
                     or kw in r.path.casefold()]
         if self._traffic is not None:
@@ -764,6 +827,8 @@ class ProcessPage(BasePage):
         kw = self.search.text().strip()
         if not rows and kw:
             self.overlay.show_empty(kw)
+            if kw == self._linked_pid:
+                self.overlay.hint.setText("该进程可能已退出，清空搜索可查看其他进程。")
         else:
             self.overlay.hide_all()
         total = len(self._rows)
@@ -804,6 +869,15 @@ class ProcessPage(BasePage):
     def _selected_pid(self) -> int | None:
         rows = self.table.selectionModel().selectedRows()
         return rows[0].data(ROLE_PID) if rows else None
+
+    def _copy_selected(self):
+        selected = self.table.selectionModel().selectedRows()
+        if not selected:
+            return
+        row = selected[0].row()
+        values = [self._model.index(row, col).data() for col in range(self._model.columnCount())]
+        QApplication.clipboard().setText("\t".join(str(v) for v in values))
+        notify(self, "success", "已复制进程信息", duration=1400)
 
     def _show_menu(self, pos) -> None:
         idx = self.table.indexAt(pos)

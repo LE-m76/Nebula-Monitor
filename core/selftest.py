@@ -1,6 +1,7 @@
 """Explicit packaged diagnostic mode; never modifies real user settings."""
 import json
 import os
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -37,6 +38,9 @@ def run(destination):
     os.environ['QT_QPA_FONTDIR']=os.path.join(os.environ.get('WINDIR',r'C:\Windows'),'Fonts')
     scratch=tempfile.TemporaryDirectory(prefix='nebula-package-test-')
     os.environ['APPDATA']=scratch.name
+    download_test = "--test-pack-download" in sys.argv
+    if download_test:
+        os.environ["LOCALAPPDATA"] = scratch.name
     from PySide6.QtWidgets import QApplication
     from ui.main_window import MainWindow,PAGES
     from PySide6.QtCore import QEvent
@@ -75,6 +79,23 @@ def run(destination):
                 if key in ("translate", "ocr"):
                     _test_paste(app, hub.current_panel, settle)
                     report["clipboard_ocr" if key == "translate" else "local_ocr"] = True
+                    if key == "translate":
+                        from core.offline_translation import installed
+                        if download_test:
+                            from core.offline_translation import install
+                            install("en_zh")
+                            report["pack_download"] = installed("en_zh")
+                        if installed("en_zh"):
+                            panel = hub.current_panel
+                            panel.engine.setCurrentIndex(panel.engine.findData("offline"))
+                            panel.input.setPlainText("The network connection is stable.")
+                            panel.run_btn.click()
+                            deadline = time.monotonic() + 30
+                            while panel._operation and time.monotonic() < deadline:
+                                settle(.05)
+                            if "网络" not in panel.output.toPlainText():
+                                raise RuntimeError(panel.status.text())
+                            report["offline_translation"] = True
                     win.grab().save(str(destination / f"{key}.png"))
                 elif key == "clipboard":
                     panel = hub.current_panel

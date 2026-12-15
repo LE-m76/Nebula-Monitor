@@ -128,12 +128,36 @@ class IconBadge(QWidget):
 
 
 # ================================================================ 工具磁贴
+class StarButton(TransparentToolButton):
+    """收藏按钮：未收藏为描边星，收藏后为实心琥珀色星。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._on = False
+        self.setFixedSize(32, 32)
+
+    def set_on(self, on: bool) -> None:
+        self._on = on
+        self.update()
+
+    def paintEvent(self, e):
+        super().paintEvent(e)
+        p = QPainter(self)
+        color = QColor(theme.AMBER if self._on else theme.TEXT_SUB)
+        if not self.isEnabled():
+            color.setAlpha(90)
+        draw_star(p, QPointF(self.width() / 2, self.height() / 2), 7.5, color, self._on)
+        p.end()
+
+
 class ToolTile(DetailCard):
     """启动器磁贴：彩色图标徽章 + 标题 + 一行说明 + 可选状态胶囊；整块可点击。
 
     继承 ``DetailCard`` 以沿用其点击 / 键盘（Enter、Space）激活约定，但不使用其
     「查看」按钮布局，因此直接初始化到 SimpleCardWidget 层。
     """
+
+    favoriteRequested = Signal(str)
 
     def __init__(self, key: str, title: str, icon, description: str, activate, parent=None):
         from qfluentwidgets import SimpleCardWidget
@@ -151,8 +175,8 @@ class ToolTile(DetailCard):
         self.setAccessibleDescription(description)
 
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(16, 12, 34, 12)
-        lay.setSpacing(14)
+        lay.setContentsMargins(14, 12, 8, 12)
+        lay.setSpacing(10)
         self.badge = IconBadge(icon, key, 42)
         lay.addWidget(self.badge, 0, Qt.AlignVCenter)
         text = QVBoxLayout()
@@ -170,7 +194,24 @@ class ToolTile(DetailCard):
         self.desc_label.setTextColor(QColor("#5B6779"), QColor("#AAB4C3"))
         text.addWidget(self.desc_label)
         lay.addLayout(text, 1)
+        self.star = StarButton(self)
+        self.star.setFocusPolicy(Qt.NoFocus)
+        self.star.clicked.connect(lambda: self.favoriteRequested.emit(self.key))
+        lay.addWidget(self.star)
         self.clicked.connect(activate)
+
+    def set_favorite(self, active: bool) -> None:
+        self.star.set_on(active)
+        action = "取消收藏" if active else "收藏"
+        self.star.setAccessibleName(action + self.title_label.text())
+        self.star.setToolTip(action + " (Ctrl+D)")
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_D and event.modifiers() == Qt.ControlModifier:
+            self.favoriteRequested.emit(self.key)
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def set_chip(self, text: str = "", kind: str = "gray") -> None:
         if text:
@@ -228,11 +269,6 @@ class ToolTile(DetailCard):
             p.setPen(pen)
             p.setBrush(Qt.NoBrush)
             p.drawRoundedRect(r.adjusted(1, 1, -1, -1), 7, 7)
-        # 右侧淡色箭头，悬停时加深
-        c = QColor(theme.TEXT_SUB if self._hover else theme.TEXT_FAINT)
-        x, y = self.width() - 18, self.height() / 2
-        p.setPen(QPen(c, 1.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-        p.drawPolyline([QPointF(x - 3, y - 5), QPointF(x + 2, y), QPointF(x - 3, y + 5)])
         p.end()
 
     def _keyboard_focus(self) -> bool:
@@ -779,3 +815,206 @@ class CopyRow(QWidget):
     def set_value(self, text: str) -> None:
         self.value.setText(text or "—")
         self.copy_btn.setEnabled(bool(text))
+
+
+# ================================================================ 状态胶囊（可读 text()）
+class StatusBadge(QWidget):
+    """任务状态胶囊：圆点（忙碌时为转圈）+ 省略文本，悬停看全文。
+
+    ``kind``：info / busy / ok / error / warn。保留 ``text()`` / ``setText()``，
+    可直接替换原来的状态标签；文本为空时自动隐藏。
+    """
+
+    _TONES = {
+        "info": ("TEXT_SUB", "TRACK"),
+        "busy": ("PRIMARY", "PRIMARY_SOFT"),
+        "ok": ("GREEN", "GREEN_SOFT"),
+        "warn": ("AMBER", "AMBER_SOFT"),
+        "error": ("RED", "RED_SOFT"),
+    }
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        from PySide6.QtCore import QTimer
+        self._text = ""
+        self._kind = "info"
+        self._angle = 0
+        self._font = ui_font(12)
+        self._timer = QTimer(self)
+        self._timer.setInterval(40)
+        self._timer.timeout.connect(self._spin)
+        self.setFixedHeight(26)
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        self.setAccessibleName("状态")
+        qconfig.themeChanged.connect(self.update)
+        self.hide()
+
+    # ---- 与标签兼容的接口
+    def text(self) -> str:
+        return self._text
+
+    def setText(self, text: str) -> None:  # noqa: N802
+        self.set_state(text, self._kind)
+
+    def kind(self) -> str:
+        return self._kind
+
+    def set_state(self, text: str, kind: str = "info") -> None:
+        if (text, kind) == (self._text, self._kind):
+            return
+        self._text, self._kind = text, kind
+        self.setAccessibleDescription(text)
+        self.updateGeometry()
+        self.setVisible(bool(text))
+        self._sync_timer()
+        self.update()
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        return QSize(QFontMetrics(self._font).horizontalAdvance(self._text) + 44, 26)
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        return QSize(min(self.sizeHint().width(), 72), 26)
+
+    def _sync_timer(self) -> None:
+        if self._kind == "busy" and self.isVisible():
+            self._timer.start()
+        else:
+            self._timer.stop()
+
+    def _spin(self) -> None:
+        self._angle = (self._angle + 24) % 360
+        self.update()
+
+    def showEvent(self, e) -> None:  # noqa: N802
+        super().showEvent(e)
+        self._sync_timer()
+
+    def hideEvent(self, e) -> None:  # noqa: N802
+        self._timer.stop()
+        super().hideEvent(e)
+
+    def paintEvent(self, _e) -> None:  # noqa: N802
+        fg_key, bg_key = self._TONES.get(self._kind, self._TONES["info"])
+        fg = QColor(theme.accent() if fg_key == "PRIMARY" else theme.color(fg_key))
+        bg = QColor(theme.color(bg_key))
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        p.setPen(Qt.NoPen)
+        p.setBrush(bg)
+        p.drawRoundedRect(r, r.height() / 2, r.height() / 2)
+        cx, cy = 14.0, r.center().y()
+        if self._kind == "busy":
+            p.setPen(QPen(fg, 1.6, Qt.SolidLine, Qt.RoundCap))
+            p.setBrush(Qt.NoBrush)
+            p.drawArc(QRectF(cx - 5, cy - 5, 10, 10), -self._angle * 16, 270 * 16)
+        else:
+            p.setBrush(fg)
+            p.drawEllipse(QPointF(cx, cy), 3.2, 3.2)
+        p.setFont(self._font)
+        p.setPen(QColor(theme.TEXT) if self._kind == "info" else fg)
+        fm = QFontMetrics(self._font)
+        avail = int(r.width()) - 24 - 10
+        shown = fm.elidedText(self._text, Qt.ElideRight, max(0, avail))
+        self.setToolTip(self._text if shown != self._text else "")
+        p.drawText(QRectF(24, 0, avail + 2, self.height()), Qt.AlignVCenter | Qt.AlignLeft, shown)
+        p.end()
+
+
+# ================================================================ 信息行
+class InfoLine(QWidget):
+    """小图标 + 说明文字（隐私提示等），比裸露的说明文字更易识别。"""
+
+    def __init__(self, text: str, icon=None, parent=None):
+        super().__init__(parent)
+        from qfluentwidgets import IconWidget
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(2, 0, 0, 0)
+        lay.setSpacing(8)
+        self.icon = IconWidget(icon or FIF.INFO, self)
+        self.icon.setFixedSize(14, 14)
+        lay.addWidget(self.icon, 0, Qt.AlignTop)
+        self.label = caption(text)
+        lay.addWidget(self.label, 1)
+        # 第一行文字与图标居中对齐
+        lay.setAlignment(self.icon, Qt.AlignTop)
+        self.icon.setContentsMargins(0, 0, 0, 0)
+
+    def setText(self, text: str) -> None:  # noqa: N802
+        self.label.setText(text)
+
+
+# ================================================================ 工具栏
+class ToolBar(QWidget):
+    """一条有底色的工具栏：``left`` 与 ``right`` 两组；宽度不足时自动分成两行。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.box = QBoxLayout(QBoxLayout.LeftToRight, self)
+        self.box.setContentsMargins(10, 8, 10, 8)
+        self.box.setSpacing(8)
+        self.left = QHBoxLayout()
+        self.left.setSpacing(6)
+        self.right = QHBoxLayout()
+        self.right.setSpacing(6)
+        self.box.addLayout(self.left)
+        self.box.addStretch(1)
+        self.box.addLayout(self.right)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        qconfig.themeChanged.connect(self.update)
+
+    def add_divider(self, layout: QHBoxLayout) -> None:
+        layout.addWidget(_VDivider(self))
+
+    def resizeEvent(self, e) -> None:  # noqa: N802
+        super().resizeEvent(e)
+        self.reflow()
+
+    def reflow(self) -> None:
+        need = self.left.minimumSize().width() + self.right.minimumSize().width() + 40
+        direction = QBoxLayout.TopToBottom if self.width() < need else QBoxLayout.LeftToRight
+        if self.box.direction() != direction:
+            self.box.setDirection(direction)
+
+    def paintEvent(self, _e) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        p.setPen(QPen(QColor(theme.BORDER), 1))
+        p.setBrush(QColor(theme.CARD))
+        p.drawRoundedRect(r, 8, 8)
+        p.end()
+
+
+class _VDivider(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(9, 22)
+
+    def paintEvent(self, _e) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setPen(QPen(QColor(theme.BORDER_STRONG), 1))
+        p.drawLine(4, 2, 4, self.height() - 2)
+        p.end()
+
+
+# ================================================================ 填充图标
+def draw_star(p: QPainter, center: QPointF, radius: float, color: QColor, filled: bool = True) -> None:
+    """五角星（收藏标记）。filled=False 时只描边。"""
+    import math
+    from PySide6.QtGui import QPolygonF
+    pts = []
+    for i in range(10):
+        r = radius if i % 2 == 0 else radius * 0.45
+        a = math.radians(-90 + i * 36)
+        pts.append(QPointF(center.x() + r * math.cos(a), center.y() + r * math.sin(a)))
+    p.save()
+    p.setRenderHint(QPainter.Antialiasing)
+    if filled:
+        p.setPen(QPen(color, 1, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.setBrush(color)
+    else:
+        p.setPen(QPen(color, 1.3, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.setBrush(Qt.NoBrush)
+    p.drawPolygon(QPolygonF(pts))
+    p.restore()
