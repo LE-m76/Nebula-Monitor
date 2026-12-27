@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import subprocess
 import time
+from datetime import datetime, timedelta
 
 import psutil
 from PySide6.QtCore import (
@@ -27,7 +28,7 @@ from PySide6.QtWidgets import (
 from qfluentwidgets import (
     SimpleCardWidget, CaptionLabel, IconWidget, TransparentPushButton, isDarkTheme,
     SearchLineEdit, SegmentedWidget, PushButton, TableView, RoundMenu, Action,
-    MessageBox, IndeterminateProgressRing, FluentIcon as FIF,
+    MessageBox, MessageBoxBase, PlainTextEdit, SubtitleLabel, IndeterminateProgressRing, FluentIcon as FIF,
 )
 from qfluentwidgets.components.widgets.table_view import TableItemDelegate
 
@@ -60,13 +61,48 @@ _IDLE = Traffic()
 # ---------------------------------------------------------------- 后台采集
 def _collect(session=None) -> dict:
     rows = processes.list_processes(sort_by="memory", limit=None, include_path=True,
-                                    include_start=session is not None)
+                                    include_start=True)
     try:
         mem_total = psutil.virtual_memory().total
     except Exception:  # noqa: BLE001
         mem_total = 0
     return {"rows": rows, "mem_total": mem_total, "session": session,
             "traffic": session.sample(rows) if session is not None else None}
+
+
+def _read_details(pid, started=None):
+    process = psutil.Process(pid)
+    with process.oneshot():
+        if started is not None and process.create_time() != started:
+            raise RuntimeError("进程已退出，原 PID 已分配给其他程序。")
+        fields = [("PID", str(pid))]
+        for label, fn in (("名称", process.name), ("路径", process.exe),
+                          ("命令行", lambda: subprocess.list2cmdline(process.cmdline())),
+                          ("启动时间", lambda: datetime.fromtimestamp(process.create_time()).strftime("%Y-%m-%d %H:%M:%S")),
+                          ("运行时长", lambda: str(timedelta(seconds=max(0, int(time.time() - process.create_time()))))),
+                          ("线程数", process.num_threads), ("工作集", lambda: fmt_bytes(process.memory_info().rss))):
+            try:
+                value = str(fn()) or "—"
+            except psutil.AccessDenied:
+                value = "权限不足"
+            fields.append((label, value))
+    return "\n\n".join(f"{key}　{value}" for key, value in fields)
+
+
+def _terminate(pid, name, started):
+    try:
+        process = psutil.Process(pid)
+        if started is None or process.create_time() != started or process.name().casefold() != name.casefold():
+            return "warning", "进程已变化", "未结束任何进程，请刷新后重试。"
+        process.terminate()
+        process.wait(timeout=1.5)
+    except psutil.TimeoutExpired:
+        return "info", "已发送结束请求", "进程仍在退出，请稍后刷新。"
+    except psutil.NoSuchProcess:
+        return "info", "进程已退出", f"{name} 已不在运行。"
+    except psutil.AccessDenied:
+        return "error", "权限不足", f"无法结束「{name}」，请检查权限。"
+    return "success", "已结束进程", f"{name}（PID {pid}）"
 
 
 class _ProcessModel(QAbstractTableModel):
@@ -87,14 +123,22 @@ class _ProcessModel(QAbstractTableModel):
     def replace(self, rows, mem_total: int, snapshot: Snapshot | None = None) -> bool:
         if self.rows == rows and self._mem_total == mem_total and self.snapshot == snapshot:
             return False
-        self.beginResetModel()
+        headers = self.HEADERS
+        if snapshot:
+            headers = self.NETWORK_HEADERS if snapshot.connections is None else self.CONNECTION_HEADERS
+        # 保留同一进程序列的模型和选区，仅通知可见区域重新取数。
+        stable = (headers == self.headers and len(self.rows) == len(rows)
+                  and all(a.pid == b.pid and a.started == b.started for a, b in zip(self.rows, rows)))
+        if not stable:
+            self.beginResetModel()
         self.rows = rows
         self._mem_total = mem_total
         self.snapshot = snapshot
-        self.headers = self.HEADERS
-        if snapshot:
-            self.headers = (self.NETWORK_HEADERS if snapshot.connections is None
-                            else self.CONNECTION_HEADERS)
+        self.headers = headers
+        if stable:
+            if rows:
+                self.dataChanged.emit(self.index(0, 0), self.index(len(rows) - 1, len(headers) - 1))
+            return False
         self.endResetModel()
         return True
 
@@ -398,7 +442,7 @@ class ProcessPage(BasePage):
         back_row.addWidget(self.back_btn)
         back_row.addStretch(1)
         self.view.layout().insertLayout(0, back_row)
-        QShortcut(QKeySequence(Qt.Key_Escape), self, self._leave_traffic,
+        QShortcut(QKeySequence(Qt.Key_Escape), self, self._escape,
                   context=Qt.WidgetWithChildrenShortcut)
         self._session: TrafficSession | None = None
         self._traffic: Snapshot | None = None
@@ -418,6 +462,7 @@ class ProcessPage(BasePage):
         self._top_cpu = None
         self._top_mem = None
         self._own_pid = os.getpid()
+        self._details_pending = False
 
         self._build_summary()
         self._build_toolbar()
@@ -451,6 +496,8 @@ class ProcessPage(BasePage):
         bar.setSpacing(10)
         self.search = SearchLineEdit()
         self.search.setPlaceholderText("搜索名称、PID 或路径")
+        self.search.setAccessibleName("筛选进程")
+        self.search.setToolTip("可用空格组合名称和路径，输入 pid:123 精确匹配 PID，Esc 清空")
         self.search.setMinimumWidth(150)
         self.search.setMaximumWidth(280)
         QShortcut(QKeySequence.Find, self, self._focus_search,
@@ -520,7 +567,7 @@ class ProcessPage(BasePage):
         h.setMinimumHeight(38)
         t.setContextMenuPolicy(Qt.CustomContextMenu)
         t.customContextMenuRequested.connect(self._show_menu)
-        t.activated.connect(lambda index: self._details(index.siblingAtColumn(COL_PID).data(ROLE_PID)))
+        t.activated.connect(lambda index: self._details(self._model.rows[index.row()]))
         QShortcut(QKeySequence.Copy, t, self._copy_selected, context=Qt.WidgetWithChildrenShortcut)
         t.setMinimumHeight(360)
         grid.addWidget(t, 0, 0)
@@ -556,6 +603,12 @@ class ProcessPage(BasePage):
             self._refresh_pending = True
         else:
             self.refresh()
+
+    def _escape(self):
+        if self.search.text():
+            self.search.clear()
+        else:
+            self._leave_traffic()
 
     def _leave_traffic(self):
         if self._session is not None:
@@ -768,8 +821,11 @@ class ProcessPage(BasePage):
         if kw and kw == self._linked_pid:
             rows = [r for r in rows if str(r.pid) == kw]
         elif kw:
-            rows = [r for r in rows if kw in r.name.casefold() or kw in str(r.pid)
-                    or kw in r.path.casefold()]
+            words = kw.split()
+            rows = [r for r in rows if all(
+                str(r.pid) == word[4:] if word.startswith("pid:") else
+                word in r.name.casefold() or word in str(r.pid) or word in r.path.casefold()
+                for word in words)]
         if self._traffic is not None:
             if self._traffic.connections is not None:
                 return sorted(rows, key=lambda r: -self._traffic.connections.get(r.pid, 0))
@@ -811,13 +867,15 @@ class ProcessPage(BasePage):
         t = self.table
         rows = self._sorted_filtered()
         sel_pid = self._selected_pid()
+        selected = next((r for r in self._model.rows if r.pid == sel_pid), None) if sel_pid is not None else None
         scroll = t.verticalScrollBar().value()
         previous_headers = self._model.headers
         if self._model.replace(rows, self._mem_total, self._traffic):
             if self._model.headers != previous_headers:
                 self._set_column_widths()
-            if sel_pid is not None:
-                sel_row = next((i for i, r in enumerate(rows) if r.pid == sel_pid), None)
+            if selected is not None:
+                sel_row = next((i for i, r in enumerate(rows)
+                                if r.pid == sel_pid and r.started == selected.started), None)
                 if sel_row is None:
                     t.clearSelection()
                 else:
@@ -889,12 +947,14 @@ class ProcessPage(BasePage):
 
         menu = RoundMenu(parent=self)
         menu.setAttribute(Qt.WA_DeleteOnClose)
-        a_kill = Action(FIF.CLOSE, "结束进程", triggered=lambda: self._end_process(pid, name))
+        a_kill = Action(FIF.CLOSE, "结束进程", triggered=lambda: self._end_process(pid, name, row.started))
         a_open = Action(FIF.FOLDER, "打开文件位置", triggered=lambda: self._open_location(path))
         a_open.setEnabled(bool(path))
+        a_kill.setEnabled(row.started is not None and pid not in (0, 4, self._own_pid)
+                          and name.casefold() not in _PROTECTED)
         menu.addAction(a_kill)
         menu.addAction(a_open)
-        menu.addAction(Action(FIF.INFO, "进程详情", triggered=lambda:self._details(pid)))
+        menu.addAction(Action(FIF.INFO, "进程详情", triggered=lambda: self._details(row)))
         menu.addSeparator()
         menu.addAction(Action(FIF.COPY, "复制 PID",
                               triggered=lambda: self._copy(str(pid), "PID")))
@@ -909,25 +969,35 @@ class ProcessPage(BasePage):
         QApplication.clipboard().setText(text)
         notify(self, "success", f"已复制{what}", text, duration=1600)
 
-    def _details(self,pid):
-        from datetime import datetime
-        def collect():
-            p = psutil.Process(pid)
-            with p.oneshot():
-                started = p.create_time()
-                fields = [("名称",p.name()),("PID",str(pid)),("路径",p.exe()),
-                          ("命令行",__import__('subprocess').list2cmdline(p.cmdline())),
-                          ("启动时间",datetime.fromtimestamp(started).strftime('%Y-%m-%d %H:%M:%S')),
-                          ("运行时长",str(__import__('datetime').timedelta(seconds=int(time.time()-started))))]
-            return '\n\n'.join(f'{k}：{v}' for k,v in fields)
-        w = TaskWorker(collect)
-        if not hasattr(self,'_detail_workers'):
-            self._detail_workers = []
-        self._detail_workers.append(w)
-        w.done.connect(lambda text:MessageBox('进程详情',text,self.window()).exec())
-        w.failed.connect(lambda msg:notify(self,'error','无法读取进程详情',msg))
-        w.finished.connect(lambda:self._detail_workers.remove(w))
-        w.start()
+    def _details(self, row):
+        if self._details_pending:
+            return
+        self._details_pending = True
+        worker = TaskWorker(_read_details, row.pid, row.started, parent=self)
+        worker.done.connect(self._show_details)
+        worker.failed.connect(lambda msg: notify(self, "error", "无法读取进程详情", msg) if self.isVisible() else None)
+        worker.finished.connect(lambda: setattr(self, "_details_pending", False))
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def _show_details(self, text):
+        if not self.isVisible():
+            return
+        dialog = MessageBoxBase(self.window())
+        dialog.viewLayout.addWidget(SubtitleLabel("进程详情"))
+        body = PlainTextEdit()
+        body.setReadOnly(True)
+        body.setPlainText(text)
+        body.setMinimumWidth(max(300, min(600, self.window().width() - 144)))
+        body.setMinimumHeight(max(140, min(360, self.window().height() - 244)))
+        dialog.viewLayout.addWidget(body)
+        dialog.yesButton.setText("复制详情")
+        dialog.cancelButton.setText("关闭")
+        dialog.cancelButton.setFocus()
+        if dialog.exec():
+            QApplication.clipboard().setText(text)
+            notify(self, "success", "已复制进程详情", duration=1400)
+        dialog.deleteLater()
 
     def _open_location(self, path: str) -> None:
         if not path or not os.path.exists(path):
@@ -938,7 +1008,7 @@ class ProcessPage(BasePage):
         except OSError as exc:
             notify(self, "error", "打开失败", str(exc))
 
-    def _end_process(self, pid: int, name: str) -> None:
+    def _end_process(self, pid: int, name: str, started: float | None) -> None:
         if pid is None:
             return
         if name.lower() in _PROTECTED or pid in (0, 4):
@@ -955,21 +1025,14 @@ class ProcessPage(BasePage):
         )
         box.yesButton.setText("结束进程")
         box.cancelButton.setText("取消")
-        if not box.exec():
+        box.cancelButton.setFocus()
+        confirmed = box.exec()
+        box.deleteLater()
+        if not confirmed:
             return
-        try:
-            proc = psutil.Process(pid)
-            proc.terminate()
-            try:
-                proc.wait(timeout=1.5)
-            except psutil.TimeoutExpired:
-                pass
-            notify(self, "success", "已结束进程", f"{name}（PID {pid}）")
-        except psutil.NoSuchProcess:
-            notify(self, "info", "进程已退出", f"{name} 已不在运行。")
-        except psutil.AccessDenied:
-            notify(self, "error", "权限不足",
-                   f"无法结束「{name}」，请以管理员身份运行 Nebula Monitor 后重试。")
-        except Exception as exc:  # noqa: BLE001
-            notify(self, "error", "结束进程失败", str(exc))
-        self.refresh()
+        worker = TaskWorker(_terminate, pid, name, started, parent=self)
+        worker.done.connect(lambda result: notify(self, *result))
+        worker.failed.connect(lambda msg: notify(self, "error", "结束进程失败", msg))
+        worker.finished.connect(self.refresh)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()

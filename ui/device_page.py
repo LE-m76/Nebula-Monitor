@@ -1,6 +1,6 @@
 """设备页：已连接的蓝牙设备（类别图标、连接方式、电量）与详情。
 
-- 首次枚举可能需要 30 秒左右：显示骨架占位，完成后渲染设备卡片网格。
+- 后台并行枚举经典蓝牙与 LE：显示骨架占位，完成后渲染设备卡片网格。
 - 页面可见时每 30 秒自动刷新；刷新时原地更新卡片，不重建控件。
 - 与低电量提醒共用会话缓存，页面回收后无需重复查询。
 """
@@ -11,18 +11,18 @@ from functools import partial
 from threading import Event
 
 from PySide6.QtCore import Qt, QTimer, QUrl, QRectF, QPointF, QSize
-from PySide6.QtGui import QDesktopServices, QPainter, QColor, QFont, QPen, QPainterPath
+from PySide6.QtGui import QImageReader, QPixmap, QKeySequence, QShortcut, QDesktopServices, QPainter, QColor, QFont, QPen, QPainterPath
 from PySide6.QtWidgets import QApplication, QHBoxLayout, QVBoxLayout, QWidget, QSizePolicy
 from qfluentwidgets import (
-    BodyLabel, CaptionLabel, CardWidget, FluentIcon as FIF, IndeterminateProgressRing,
-    MessageBoxBase, PrimaryPushButton, PushButton, SimpleCardWidget, SubtitleLabel,
-    isDarkTheme, qconfig, SwitchButton,
+    BodyLabel, CaptionLabel, FluentIcon as FIF, IndeterminateProgressRing,
+    MessageBoxBase, PrimaryPushButton, PushButton, SubtitleLabel,
+    isDarkTheme, qconfig, SwitchButton, ComboBox, SearchLineEdit, TransparentPushButton,
 )
 
 from core.windows_tools import bluetooth_radio_state
 from core.config import get_settings
 from ui.bluetooth_monitor import BluetoothMonitor, device_key, known_level
-from ui.common import Card, KeyValueGrid, StatusPill, notify
+from ui.common import Card, KeyValueGrid, StatusPill, SurfaceCard, notify
 from ui.feature_base import FeaturePage
 from ui.storage_page import ResponsiveGrid
 from ui.widgets import ElidedCaptionLabel, ElidedStrongLabel, num_font, resolve_color, ui_font
@@ -37,6 +37,7 @@ CATEGORIES = {
     "gamepad": ("游戏手柄", "CHART_NET_UP"),
     "phone": ("手机", "CHART_NET_DOWN"),
     "other": ("蓝牙设备", "PRIMARY"),
+    "watch": ("手表 / 手环", "CHART_NET_UP"),
 }
 
 
@@ -63,6 +64,21 @@ def battery_spec(level) -> str:
     return "RED"
 
 
+def product_photo(row):
+    """只按明确的本机型号、设备名或同容器别名匹配；不发送设备信息。"""
+    from core.device_photos import device_photo
+    manufacturer = row.get("manufacturer") or ""
+    for name in (row.get("model"), row.get("name"), *row.get("aliases", [])):
+        if not name:
+            continue
+        path = device_photo(name)
+        if not path and manufacturer:
+            path = device_photo(f"{manufacturer} {name}")
+        if path:
+            return path
+    return None
+
+
 # ---------------------------------------------------------------- 自绘部件
 class DeviceGlyph(QWidget):
     """类别图标：圆角浅色底 + 线性图标，按类别着色，随主题换色。"""
@@ -70,8 +86,32 @@ class DeviceGlyph(QWidget):
     def __init__(self, category: str = "other", size: int = 44, parent=None):
         super().__init__(parent)
         self._cat = category
+        self._size = size
+        self._path = None
+        self._photo = QPixmap()
         self.setFixedSize(size, size)
         qconfig.themeChanged.connect(self.update)
+
+    def set_photo(self, path: str | None, *, detail=False) -> None:
+        if path == self._path:
+            return
+        self._path = path
+        self._photo = QPixmap()
+        target = QSize(166, 102) if detail else QSize(84, 50)
+        if path:
+            reader = QImageReader(path)
+            reader.setAutoTransform(True)
+            original = reader.size()
+            if original.isValid():
+                reader.setScaledSize(original.scaled(target * 2, Qt.KeepAspectRatio))
+                self._photo = QPixmap.fromImage(reader.read())
+        if self._photo.isNull():
+            self.setFixedSize(self._size, self._size)
+            self.setToolTip("")
+        else:
+            self.setFixedSize(target)
+            self.setToolTip("型号参考图，配色以实物为准")
+        self.update()
 
     def set_category(self, category: str) -> None:
         if category != self._cat:
@@ -81,6 +121,19 @@ class DeviceGlyph(QWidget):
     def paintEvent(self, _e) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
+        if not self._photo.isNull():
+            p.setRenderHint(QPainter.SmoothPixmapTransform)
+            bounds = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+            shape = QPainterPath()
+            shape.addRoundedRect(bounds, 9, 9)
+            p.setClipPath(shape)
+            p.fillRect(bounds, QColor("#cbd5e1" if isDarkTheme() else "#f1f5f9"))
+            fitted = self._photo.size().scaled(self.size(), Qt.KeepAspectRatio)
+            dest = QRectF(0, 0, fitted.width(), fitted.height())
+            dest.moveCenter(bounds.center())
+            p.drawPixmap(dest, self._photo, QRectF(self._photo.rect()))
+            p.end()
+            return
         s = float(self.width())
         spec = CATEGORIES.get(self._cat, CATEGORIES["other"])[1]
         c = resolve_color(spec)
@@ -152,6 +205,13 @@ class DeviceGlyph(QWidget):
         p.drawLine(QPointF(11, 17), QPointF(13, 17))
 
     @staticmethod
+    def _draw_watch(p, c):
+        p.drawRoundedRect(QRectF(6.5, 6, 11, 12), 3.5, 3.5)
+        p.drawLine(QPointF(9, 3.5), QPointF(15, 3.5))
+        p.drawLine(QPointF(9, 20.5), QPointF(15, 20.5))
+        p.drawPolyline([QPointF(12, 9), QPointF(12, 12), QPointF(14, 13)])
+
+    @staticmethod
     def _draw_other(p, c):
         path = QPainterPath()
         path.moveTo(8, 9)
@@ -169,6 +229,7 @@ class BatteryGauge(QWidget):
     def __init__(self, compact: bool = False, parent=None):
         super().__init__(parent)
         self._level = None
+        self.setToolTip("该设备或驱动没有向 Windows 报告电量")
         self._compact = compact
         self.setFixedHeight(26)
         self.setMinimumWidth(110)
@@ -231,13 +292,13 @@ class BatteryGauge(QWidget):
         p.end()
 
 
-class SkeletonCard(SimpleCardWidget):
+class SkeletonCard(SurfaceCard):
     """加载占位：与设备卡同尺寸的灰色块，透明度随页面的脉冲相位变化。"""
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.phase = 0.0
-        self.setFixedHeight(136)
+        self.setFixedHeight(142)
 
     def paintEvent(self, e) -> None:
         super().paintEvent(e)
@@ -273,13 +334,13 @@ class _Chevron(QWidget):
 
 
 def connection_badge(row):
-    state = row.get("connected", True)
+    state = row.get("connected")
     if state is None:
         return "连接未确认", "gray"
     return ("已连接", "green") if state else ("未连接", "gray")
 
 
-class DeviceCard(CardWidget):
+class DeviceCard(SurfaceCard):
     """单台设备卡：类别图标、名称、类别/方式、电量、连接状态。点击查看详情。"""
 
     def __init__(self, row: dict, parent=None):
@@ -287,7 +348,8 @@ class DeviceCard(CardWidget):
         self.row = row
         self.setCursor(Qt.PointingHandCursor)
         self.setFocusPolicy(Qt.StrongFocus)
-        self.setFixedHeight(136)
+        self.setClickEnabled(True)
+        self.setFixedHeight(142)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(18, 18, 16, 16)
         lay.setSpacing(0)
@@ -330,8 +392,10 @@ class DeviceCard(CardWidget):
         self.name.setText(name)
         cat = row.get("category") or "other"
         self.glyph.set_category(cat)
+        self.glyph.set_photo(product_photo(row))
         label = CATEGORIES.get(cat, CATEGORIES["other"])[0]
-        extra = row.get("manufacturer") or row.get("model") or ""
+        extra = next((s for s in (row.get("model"), row.get("manufacturer"))
+                      if s and s.casefold() not in name.casefold()), "")
         self.kind.setText(f"{label} · {extra}" if extra else label)
         self.battery.set_level(row.get("battery"))
         self.transport.set_state(transport_text(row), "blue" if is_le(row) else "gray")
@@ -339,7 +403,13 @@ class DeviceCard(CardWidget):
         battery = row.get("battery")
         level = f"电量 {battery}%" if battery is not None else "电量未知"
         self.setAccessibleName(f"{name}，{connection_badge(row)[0]}，{level}，查看详情")
-        self.setToolTip(f"{name}\n点击查看详情")
+        self.setToolTip(f"{name}\n点击或按 Enter 查看详情")
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self.rect().contains(event.position().toPoint()):
+            super().mouseReleaseEvent(event)
+        else:
+            event.ignore()
 
     def keyPressEvent(self, event):
         if event.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
@@ -400,9 +470,10 @@ class DevicePage(FeaturePage):
                          "当前已连接的蓝牙设备；电量取决于设备和 Windows 驱动是否提供", parent)
         self.status.hide()
         self.rows: list[dict] = []
-        self._cards: dict[str, DeviceCard] = {}
+        self._cards: dict[str | tuple[str, int], DeviceCard] = {}
         self._loading = False
         self._radio = None
+        self._last_radio_check = float("-inf")
         self._stop_query = Event()
         self.monitor = getattr(self.window(), "bluetooth", None) or BluetoothMonitor(self)
         self.monitor.started.connect(self._started)
@@ -411,9 +482,14 @@ class DevicePage(FeaturePage):
         self.alert_switch = SwitchButton()
         self.alert_switch.checkedChanged.connect(self._toggle_alerts)
         self.actions.insertWidget(0, self.alert_switch)
+        self.gallery_btn = PushButton(FIF.DOWNLOAD, "下载图库")
+        self.gallery_btn.setToolTip("从 VGN 和罗技下载设备参考图，已有图片会保留")
+        self.gallery_btn.clicked.connect(self._get_gallery)
+        self.actions.insertWidget(0, self.gallery_btn)
         self.sync_alerts()
 
         self._build_header()
+        self._build_filters()
         self.skeleton = ResponsiveGrid(300, 4, 12)
         self._skeletons = [SkeletonCard() for _ in range(3)]
         self.skeleton.set_widgets(self._skeletons)
@@ -426,7 +502,7 @@ class DevicePage(FeaturePage):
 
         self.timer = QTimer(self)
         self.timer.setInterval(REFRESH_MS)
-        self.timer.timeout.connect(self.refresh)
+        self.timer.timeout.connect(self.monitor.refresh_if_stale)
         self._pulse = QTimer(self)
         self._pulse.setInterval(60)
         self._pulse.timeout.connect(self._tick_pulse)
@@ -438,6 +514,29 @@ class DevicePage(FeaturePage):
             self._show("loading")
         if self.monitor.busy:
             self._started()
+
+    def _get_gallery(self):
+        from qfluentwidgets import MessageBox
+        from core.device_photos import download_gallery
+        dialog = MessageBox("下载设备图库", "从 VGN 和罗技下载 34 款产品参考图，约 1.2 MB。"
+                            "已保存的图片会保留。设备名称和蓝牙地址不会发送给厂商。", self.window())
+        dialog.yesButton.setText("下载")
+        dialog.cancelButton.setText("取消")
+        confirmed = dialog.exec()
+        dialog.deleteLater()
+        if confirmed:
+            self.status.setText("正在连接厂商图库…")
+            self.run(partial(download_gallery, self._stop_query), self._gallery_ready,
+                     button=self.gallery_btn, progress=self.status.setText)
+
+    def _gallery_ready(self, result):
+        ready, total = result
+        for card in self._cards.values():
+            card.glyph.set_photo(product_photo(card.row))
+        self.status.setText("" if ready == total else
+                            f"已有 {ready} / {total} 张设备图。部分图片下载或校验失败，可稍后重新下载。")
+        if ready == total:
+            notify(self, "success", "设备图库已就绪", f"{ready} 张参考图可离线使用")
 
     def _toggle_alerts(self, enabled):
         settings = get_settings()
@@ -467,7 +566,7 @@ class DevicePage(FeaturePage):
         col.setSpacing(2)
         self.summary = SubtitleLabel("正在查询蓝牙设备…")
         col.addWidget(self.summary)
-        self.sub = CaptionLabel("首次查询可能需要 30 秒左右")
+        self.sub = CaptionLabel("正在查找经典蓝牙和低功耗 LE 设备")
         self.sub.setWordWrap(True)
         self.summary.setWordWrap(True)
         self.sub.setTextColor(QColor("#5B6779"), QColor("#AAB4C3"))
@@ -491,11 +590,93 @@ class DevicePage(FeaturePage):
         head.body.addLayout(row)
         self.vbox.addWidget(head)
 
+    def _build_filters(self):
+        self.filters = QWidget()
+        layout = QHBoxLayout(self.filters)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
+        self.search = SearchLineEdit()
+        self.search.setPlaceholderText("查找名称、型号、类别或地址  Ctrl+F")
+        self.search.setAccessibleName("搜索蓝牙设备")
+        self.search.textChanged.connect(self._filter)
+        self.search.returnPressed.connect(self._open_match)
+        layout.addWidget(self.search, 1)
+        self.scope = ComboBox()
+        self.scope.setAccessibleName("筛选设备")
+        self.scope.addItems(["全部设备", "已连接", "低电量", "电量未知", "连接未确认"])
+        self.scope.currentIndexChanged.connect(self._filter)
+        layout.addWidget(self.scope)
+        self.order = ComboBox()
+        self.order.setAccessibleName("排列设备")
+        self.order.addItems(["按名称排序", "电量从低到高", "电量从高到低"])
+        self.order.currentIndexChanged.connect(self._filter)
+        layout.addWidget(self.order)
+        self.vbox.addWidget(self.filters)
+        QShortcut(QKeySequence.Find, self, self._focus_search, context=Qt.WidgetWithChildrenShortcut)
+
+    def _focus_search(self):
+        if self.filters.isVisible():
+            self.search.setFocus()
+            self.search.selectAll()
+            self.ensureWidgetVisible(self.search)
+
+    def _open_match(self):
+        matches = self.grid.widgets()
+        if matches and self.grid.isVisible():
+            self.show_details(matches[0].row)
+
+    def _clear_filters(self):
+        self.search.clear()
+        self.scope.setCurrentIndex(0)
+        self.search.setFocus()
+
+    def _filter(self, *_):
+        if not self.rows:
+            return
+        terms = self.search.text().casefold().split()
+        scope = self.scope.currentIndex()
+        order = self.order.currentIndex()
+        cards = []
+        for card in self._cards.values():
+            row = card.row
+            level = known_level(row)
+            name = " ".join(str(row.get(k) or "") for k in
+                            ("name", "model", "manufacturer", "address", "transport"))
+            category = CATEGORIES.get(row.get("category"), CATEGORIES["other"])[0]
+            aliases = " ".join(row.get("aliases", []))
+            address = (row.get("address") or "").replace(":", "")
+            text = f"{name} {aliases} {category} {address}".casefold()
+            if any(term not in text for term in terms):
+                continue
+            if scope == 1 and row.get("connected") is not True:
+                continue
+            if scope == 2 and (level is None or level > self.monitor.threshold):
+                continue
+            if scope == 3 and row.get("battery") is not None:
+                continue
+            if scope == 4 and row.get("connected") is not None:
+                continue
+            cards.append(card)
+        cards.sort(key=lambda c: (c.row.get("name") or "").casefold())
+        if order:
+            direction = 1 if order == 1 else -1
+            cards.sort(key=lambda c: (c.row.get("battery") is None, direction * (c.row.get("battery") or 0)))
+        for card in self._cards.values():
+            if card not in cards:
+                card.hide()
+        if self.grid.widgets() != cards:
+            self.grid.set_widgets(cards)
+        if not cards:
+            self.panel.set_state("没有匹配的设备", "可以清除筛选条件，或刷新蓝牙连接状态。",
+                                 ("清除筛选", self._clear_filters), ("刷新", self.refresh))
+        self._show("list" if cards else "filtered")
+
     # ------------------------------------------------------------ 状态
     def _show(self, mode: str) -> None:
         self.skeleton.setVisible(mode == "loading")
         self.grid.setVisible(mode == "list")
-        self.panel.setVisible(mode in ("empty", "error"))
+        self.panel.setVisible(mode in ("empty", "error", "filtered"))
+        self.filters.setVisible(mode in ("list", "filtered"))
         self._mode = mode
         self._update_pulse()
 
@@ -539,7 +720,8 @@ class DevicePage(FeaturePage):
             return
         self._set_busy(False)
         self._apply(rows, self.monitor.seen_at)
-        if not rows and self.isVisible():
+        if not rows and self.isVisible() and time.monotonic() - self._last_radio_check > 15:
+            self._last_radio_check = time.monotonic()
             self.run(partial(bluetooth_radio_state, cancel=self._stop_query),
                      self._radio_loaded, on_error=lambda _m: None)
 
@@ -560,9 +742,9 @@ class DevicePage(FeaturePage):
         self._show("error")
 
     def _radio_loaded(self, state: str) -> None:
-        self._radio = state
-        if self.rows:
+        if self.rows or self._stop_query.is_set() or self._mode != "empty":
             return
+        self._radio = state
         self._render_empty()
 
     def _render_empty(self) -> None:
@@ -593,33 +775,32 @@ class DevicePage(FeaturePage):
             self._render_empty()
             self._show("empty")
             return
+        self._radio = None
         n = len(self.rows)
-        pending = sum(row.get("connected", True) is None for row in self.rows)
+        pending = sum(row.get("connected") is None for row in self.rows)
         self.summary.setText(f"检测到 {n} 台设备 · {pending} 台连接未确认" if pending else f"已连接 {n} 台设备")
         low = [r for r in self.rows if (level := known_level(r)) is not None
                and level <= self.monitor.threshold]
         self.low_pill.set_state(f"{len(low)} 台电量低", "amber")
         self.low_pill.setVisible(bool(low))
 
-        cards, fresh = [], {}
+        fresh = {}
         for row in self.rows:
             key = device_key(row)
+            if key in fresh:
+                key = (key, len(fresh))
             card = self._cards.pop(key, None)
             if card is None:
-                card = DeviceCard(row)
+                card = DeviceCard(row, self.grid)
                 card.clicked.connect(lambda c=card: self.show_details(c.row))
             else:
                 card.set_row(row)
             fresh[key] = card
-            cards.append(card)
         for stale in self._cards.values():
             stale.hide()
             stale.deleteLater()
         self._cards = fresh
-        old = self.grid.widgets()
-        if old != cards:
-            self.grid.set_widgets(cards)
-        self._show("list")
+        self._filter()
 
     # ------------------------------------------------------------ 生命周期
     def showEvent(self, e) -> None:
@@ -657,7 +838,9 @@ class DevicePage(FeaturePage):
         dialog = MessageBoxBase(self.window())
         head = QHBoxLayout()
         head.setSpacing(14)
-        head.addWidget(DeviceGlyph(row.get("category") or "other", 52), 0, Qt.AlignTop)
+        glyph = DeviceGlyph(row.get("category") or "other", 52)
+        glyph.set_photo(product_photo(row), detail=True)
+        head.addWidget(glyph, 0, Qt.AlignTop)
         col = QVBoxLayout()
         col.setSpacing(2)
         title = SubtitleLabel(row.get("name") or "未命名设备")
@@ -685,17 +868,38 @@ class DevicePage(FeaturePage):
         for key, label in (("manufacturer", "制造商"), ("model", "型号")):
             if row.get(key):
                 fields[label] = row[key]
-        if "paired" in row:
+        if row.get("paired") is not None:
             fields["已配对"] = "是" if row.get("paired") else "否"
         fields["最近读取"] = row.get("seen_at") or "—"
         details = KeyValueGrid(list(fields))
         for key, value in fields.items():
+            label = details._values[key]
+            label.setTextFormat(Qt.PlainText)
+            label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            label.setWordWrap(True)
+            label.setMaximumWidth(340)
             details.set(key, str(value))
         dialog.viewLayout.addWidget(details)
-        dialog.widget.setMinimumWidth(420)
+        if row.get("connected") is None:
+            note = CaptionLabel("仅检测到 Windows 设备记录，电量可能为上次连接的读数。")
+            note.setWordWrap(True)
+            dialog.viewLayout.addWidget(note)
+        copy = TransparentPushButton(FIF.COPY, "复制设备信息")
+        copy.clicked.connect(lambda: self._copy_info(row, fields, copy))
+        dialog.viewLayout.addWidget(copy, 0, Qt.AlignLeft)
+        dialog.widget.setMinimumWidth(460)
+        dialog.widget.setMaximumWidth(540)
         dialog.cancelButton.setText("关闭")
         dialog.yesButton.setText("复制蓝牙地址")
         dialog.yesButton.setEnabled(bool(row.get("address")))
         if dialog.exec() and row.get("address"):
             QApplication.clipboard().setText(row["address"])
             notify(self, "success", "已复制蓝牙地址", row["address"], 1800)
+
+        dialog.deleteLater()
+
+    @staticmethod
+    def _copy_info(row, fields, button):
+        lines = [row.get("name") or "未命名设备", *(f"{k}：{v}" for k, v in fields.items())]
+        QApplication.clipboard().setText("\n".join(lines))
+        button.setText("设备信息已复制")

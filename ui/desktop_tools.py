@@ -220,7 +220,7 @@ class FloatingMonitor(QWidget):
         if io is not None:
             lines.append(f"磁盘　读 {fmt_rate(getattr(io, 'disk_read_bps', 0) or 0)}　"
                          f"写 {fmt_rate(getattr(io, 'disk_write_bps', 0) or 0)}")
-        lines.append("双击打开主窗口 · 右键更多选项")
+        lines.append("双击指标打开详情 · 右键更多选项")
         self._tip = "\n".join(lines)
 
         if gpu_on != self._gpu_on:
@@ -671,7 +671,22 @@ class FloatingMonitor(QWidget):
 
     def mouseDoubleClickEvent(self, e):
         if e.button() == Qt.LeftButton:
-            self.navigate.emit("overview")
+            point = e.position() - self._panel().topLeft()
+            metric = None
+            if self._layout == "compact":
+                for _, _, key, left, width, _ in self._items:
+                    if left <= point.x() <= left + width:
+                        metric = key
+                        break
+            else:
+                index = int((point.y() - self._pad + 1) // (self._row_h + self._row_gap))
+                metrics = self._metrics()
+                if 0 <= index < len(metrics):
+                    metric = metrics[index][1]
+            self._drag = None
+            self.navigate.emit({"cpu": "process", "gpu": "history", "mem": "clean",
+                                "read": "storage", "write": "storage", "disk": "storage",
+                                "down": "network", "up": "network", "net": "network"}.get(metric, "overview"))
 
     def contextMenuEvent(self, e):
         menu = CheckableMenu(parent=self, indicatorType=MenuIndicatorType.CHECK)

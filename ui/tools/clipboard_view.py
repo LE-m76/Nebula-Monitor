@@ -529,7 +529,11 @@ class ClipboardView(ToolView):
     def thumbnail(self, entry) -> QPixmap:
         pix = self._thumbs.get(id(entry))
         if pix is None:
-            pix = QPixmap.fromImage(entry.value.scaled(64, 64, Qt.KeepAspectRatioByExpanding,
+            # 先在原图上截取中心正方形，避免长截图缩放成超长位图。
+            image = entry.value
+            side = min(image.width(), image.height())
+            square = image.copy((image.width()-side)//2, (image.height()-side)//2, side, side) if max(image.width(), image.height()) > side * 2 else image
+            pix = QPixmap.fromImage(square.scaled(64, 64, Qt.KeepAspectRatioByExpanding,
                                                        Qt.SmoothTransformation))
             pix.setDevicePixelRatio(2)
             self._thumbs[id(entry)] = pix
@@ -575,18 +579,20 @@ class ClipboardView(ToolView):
             self.status.setText("已删除 1 条记录")
 
     def _render(self, *_):
-        term = self.search.text().strip().casefold()
+        terms = self.search.text().casefold().split()
         mode = self.filters.currentIndex()
         rows = [entry for entry in self.history.entries
                 if (mode == 0 or (mode == 1 and not entry.image) or
                     (mode == 2 and entry.image) or (mode == 3 and entry.favorite))
-                and (not term or (not entry.image and term in entry.value.casefold()))]
+                and (not terms or all(term in (entry.summary if entry.image else entry.value.casefold())
+                                      for term in terms))]
         keep = self.current if self.current in rows else None
         self.visible_entries = rows
         live = {id(e) for e in self.history.entries}
         self._thumbs = {k: v for k, v in self._thumbs.items() if k in live}
         total = len(self.history.entries)
-        self.history_card.set_hint(f"{len(rows)} / {total} 条" if total else "")
+        used = sum(entry.size for entry in self.history.entries)
+        self.history_card.set_hint(f"{len(rows)} / {total} 条 · {used / 1048576:.1f} MB" if total else "")
         self.clear_btn.setEnabled(bool(self.history.entries))
         self.list.blockSignals(True)
         self.list.clear()

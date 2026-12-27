@@ -55,4 +55,6 @@ def cleanings():
 
 def export_csv(path, headers, rows):
     with open(path, "w", newline="", encoding="utf-8-sig") as f:
-        csv.writer(f).writerows([headers, *rows])
+        writer = csv.writer(f)
+        writer.writerow(headers)
+        writer.writerows(rows)

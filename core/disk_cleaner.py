@@ -3,7 +3,7 @@
 风险分级（参考 BleachBit / Windows 存储感知）：
 - L1 safe   只删可再生的临时/缓存文件，删完应用会自己重建；
 - L2 caution 可删但有小副作用（如 Prefetch 删除后首次启动略慢、图标缓存需重启资源管理器）；
-- L3 irreversible 不可恢复，默认不勾选，需单独确认（回收站、Windows.old）。
+- L3 irreversible 回收站需单独确认，Windows.old 仅只读估算。
 - 不碰个人目录（桌面/文档/下载/图片/视频等）
 - 不删系统关键目录、程序文件
 - 被占用/无权限文件跳过并记录
@@ -13,10 +13,12 @@ from __future__ import annotations
 import ctypes
 import fnmatch
 import os
-import subprocess
-import tempfile
-from concurrent.futures import CancelledError, ThreadPoolExecutor
-from functools import partial
+import heapq
+import json
+import stat
+import time
+import zlib
+from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -41,6 +43,14 @@ class CleanTarget:
     globs: tuple[str, ...] = ()
     # 不可逆项：需用户单独确认（保留该字段以兼容旧调用）
     irreversible: bool = False
+    min_days: int = 0
+    protected: int = 0
+    unreadable: int = 0
+    preview: list[tuple[int, str]] = field(default_factory=list)
+    # 分块压缩快照，仅在当前进程内保存，避免为每个候选文件常驻 Python 对象。
+    _blocks: list[bytes] = field(default_factory=list, repr=False)
+    _roots: tuple[str, ...] = field(default=(), repr=False)
+    _ready: bool = field(default=False, repr=False)
 
     def __post_init__(self):
         if self.irreversible:
@@ -79,6 +89,9 @@ def _browser_cache_paths() -> list[str]:
         for profile in _chromium_profiles(user_data):
             candidates.append(os.path.join(profile, "Cache"))
             candidates.append(os.path.join(profile, "Code Cache"))
+            candidates.append(os.path.join(profile, "GPUCache"))
+    for profile in _chromium_profiles(os.path.join(local, "BraveSoftware", "Brave-Browser", "User Data")):
+        candidates.extend(os.path.join(profile, name) for name in ("Cache", "Code Cache", "GPUCache"))
     ff_root = os.path.join(local, "Mozilla", "Firefox", "Profiles")
     if os.path.isdir(ff_root):
         try:
@@ -95,13 +108,12 @@ def _dev_cache_paths() -> list[str]:
     appdata = os.environ.get("APPDATA", "")
     home = os.path.expanduser("~")
     candidates = [
-        os.path.join(local, "npm-cache"),
-        os.path.join(appdata, "npm-cache"),
+        os.path.join(local, "npm-cache", "_cacache"),
+        os.path.join(appdata, "npm-cache", "_cacache"),
         os.path.join(home, ".npm", "_cacache"),
         os.path.join(local, "pip", "Cache"),
         os.path.join(local, "Yarn", "Cache"),
-        os.path.join(local, "uv", "cache"),
-        os.path.join(local, "pnpm", "store"),
+        os.path.join(local, "uv", "cache", "wheels-v5"),
     ]
     return [p for p in candidates if os.path.isdir(p)]
 
@@ -129,15 +141,15 @@ def build_targets() -> list[CleanTarget]:
             key="user_temp",
             label="用户临时文件",
             category="临时文件",
-            paths=[tempfile.gettempdir()],
-            description="当前用户 %TEMP% 下的临时文件",
+            paths=[os.path.join(local, "Temp")], min_days=7,
+            description="用户本地 Temp 目录，保留最近 7 天的文件",
         ),
         CleanTarget(
             key="windows_temp",
             label="系统临时文件",
             category="临时文件",
-            paths=[os.path.join(win_dir, "Temp")],
-            description="Windows 系统临时目录",
+            paths=[os.path.join(win_dir, "Temp")], min_days=7,
+            description="Windows 临时目录，保留最近 7 天的文件",
         ),
         CleanTarget(
             key="thumbnails",
@@ -151,8 +163,8 @@ def build_targets() -> list[CleanTarget]:
             key="browser_cache",
             label="浏览器缓存",
             category="缓存",
-            paths=_browser_cache_paths(),
-            description="Edge / Chrome / Firefox 网页缓存，不含书签、密码与历史记录",
+            paths=_browser_cache_paths(), min_days=1,
+            description="Edge / Chrome / Brave / Firefox 网页缓存，不含书签、密码与历史记录",
         ),
         CleanTarget(
             key="icon_cache",
@@ -168,7 +180,7 @@ def build_targets() -> list[CleanTarget]:
             key="gpu_shader_cache",
             label="显卡着色器缓存",
             category="缓存",
-            paths=_gpu_cache_paths(),
+            paths=_gpu_cache_paths(), min_days=1,
             description="DirectX / NVIDIA / AMD 着色器缓存，删除后游戏首次启动会略慢",
         ),
         CleanTarget(
@@ -179,14 +191,14 @@ def build_targets() -> list[CleanTarget]:
             description="系统字体缓存，删除后开机由系统自动重建",
         ),
         CleanTarget(
-            key="windows_update",
+            key="windows_update", min_days=14, risk=CAUTION, default_on=False,
             label="Windows 更新缓存",
             category="系统缓存",
             paths=[os.path.join(win_dir, "SoftwareDistribution", "Download")],
             description="已下载的更新安装包；清理后不影响已安装补丁",
         ),
         CleanTarget(
-            key="delivery_optimization",
+            key="delivery_optimization", min_days=14, risk=CAUTION, default_on=False,
             label="传递优化缓存",
             category="系统缓存",
             paths=[os.path.join(local, "Microsoft", "Windows", "DeliveryOptimization")],
@@ -196,18 +208,18 @@ def build_targets() -> list[CleanTarget]:
             key="dev_cache",
             label="开发工具缓存",
             category="应用缓存",
-            paths=_dev_cache_paths(),
-            description="npm / pip / Yarn / uv / pnpm 的下载缓存，不影响已安装的依赖",
+            paths=_dev_cache_paths(), min_days=7, risk=CAUTION, default_on=False,
+            description="npm / pip / Yarn / uv 的下载缓存，不影响已安装的依赖",
         ),
         CleanTarget(
-            key="windows_logs",
+            key="windows_logs", globs=("*.log", "*.log.*", "*.etl", "*.cab"), min_days=14, risk=CAUTION, default_on=False,
             label="系统日志",
             category="诊断",
             paths=[os.path.join(win_dir, "Logs")],
             description="Windows 组件日志（CBS、DISM 等）；正在被占用的日志会自动跳过",
         ),
         CleanTarget(
-            key="crash_dumps",
+            key="crash_dumps", min_days=14, risk=CAUTION, default_on=False,
             label="崩溃转储与错误报告",
             category="诊断",
             paths=[
@@ -218,7 +230,7 @@ def build_targets() -> list[CleanTarget]:
             description="程序崩溃转储与 Windows 错误报告，删除不影响使用",
         ),
         CleanTarget(
-            key="prefetch",
+            key="prefetch", min_days=30, globs=("*.pf",),
             label="预读取文件",
             category="系统缓存",
             paths=[os.path.join(win_dir, "Prefetch")],
@@ -238,76 +250,161 @@ def build_targets() -> list[CleanTarget]:
             key="windows_old",
             label="旧版本 Windows 备份",
             category="其它",
-            paths=[os.path.join(system_drive, "Windows.old")],
-            description="系统升级前的备份目录；删除后无法回退到旧版本，需要管理员权限",
+            paths=[os.path.join(system_drive, os.sep, "Windows.old")],
+            removable=False,
+            description="仅统计。请在 Windows 存储设置中管理系统回退文件",
             irreversible=True,
         ),
     ]
+    for t in targets:
+        t.paths = list(dict.fromkeys(os.path.normpath(p) for p in t.paths if os.path.isabs(p)))
     return targets
 
 
-def _dir_size(path: str, globs: tuple[str, ...] = (), cancel=None) -> tuple[int, int]:
-    """复用 Windows 枚举时已有的文件大小，避免对每个文件再查询两次。"""
-    total = count = 0
-    pending = [path]
-    while pending:
-        if cancel is not None and cancel.is_set():
-            raise CancelledError()
-        folder = pending.pop()
+# Temp 可能含恢复副本、开发项目和仍在使用的解压版程序。
+_TEMP_SKIP = frozenset({".git", ".svn", "node_modules", ".venv", "venv", "autosave", "recovery"})
+_PERSONAL = frozenset({
+    ".doc", ".docx", ".ppt", ".pptx", ".xls", ".xlsx", ".pdf", ".rtf", ".odt", ".csv",
+    ".psd", ".ai", ".dwg", ".blend", ".db", ".sqlite", ".sqlite3", ".kdbx", ".key", ".pem",
+    ".asd", ".wbk", ".bak", ".sav", ".part", ".crdownload", ".download",
+})
+
+
+def _redirected(st):
+    return stat.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & 0x400
+
+
+def _valid_root(path: str) -> bool:
+    # 不能将相对路径、整个盘、网络共享或联接点作为清理根。
+    root = Path(path)
+    if not root.is_absolute() or root == root.parent or path.startswith("\\\\"):
+        return False
+    if ".." in root.parts:
+        return False
+    return all(not _redirected(os.lstat(p)) for p in (root, *root.parents))
+
+
+def _candidates(target, cancel):
+    cutoff = time.time_ns() - target.min_days * 86400 * 10**9
+    temporary = target.key in {"user_temp", "windows_temp"}
+    for index, root in enumerate(target._roots):
         try:
-            with os.scandir(folder) as entries:
-                for entry in entries:
-                    if cancel is not None and cancel.is_set():
-                        raise CancelledError()
-                    try:
-                        if entry.is_symlink():
-                            continue
-                        if entry.is_dir(follow_symlinks=False):
-                            if not hasattr(entry, "is_junction") or not entry.is_junction():
-                                pending.append(entry.path)
-                        elif not globs or any(fnmatch.fnmatch(entry.name, g) for g in globs):
-                            total += entry.stat(follow_symlinks=False).st_size
-                            count += 1
-                    except OSError:
-                        continue
-        except OSError:
+            if not _valid_root(root):
+                target.protected += 1
+                continue
+        except FileNotFoundError:
             continue
-    return total, count
+        except OSError:
+            target.unreadable += 1
+            continue
+        pending = [root]
+        while pending:
+            if cancel is not None and cancel.is_set():
+                raise CancelledError()
+            folder = pending.pop()
+            try:
+                with os.scandir(folder) as entries:
+                    for entry in entries:
+                        if cancel is not None and cancel.is_set():
+                            raise CancelledError()
+                        try:
+                            st = entry.stat(follow_symlinks=False)
+                        except OSError:
+                            target.unreadable += 1
+                            continue
+                        if _redirected(st):
+                            target.protected += 1
+                            continue
+                        if stat.S_ISDIR(st.st_mode):
+                            name = entry.name.casefold()
+                            if name.startswith("_mei") or (temporary and name in _TEMP_SKIP):
+                                target.protected += 1
+                            else:
+                                pending.append(entry.path)
+                            continue
+                        if not stat.S_ISREG(st.st_mode):
+                            continue
+                        if temporary and os.path.splitext(entry.name)[1].casefold() in _PERSONAL:
+                            target.protected += 1
+                            continue
+                        if target.globs and not any(fnmatch.fnmatch(entry.name, g) for g in target.globs):
+                            continue
+                        # 只读、系统、离线文件以及近期写入的文件一律保留。
+                        if (getattr(st, "st_file_attributes", 0) & 0x1005 or
+                                st.st_mtime_ns > cutoff or st.st_nlink > 1):
+                            target.protected += 1
+                            continue
+                        yield index, entry.path, st
+            except OSError:
+                target.unreadable += 1
 
 
-def _measure(target: CleanTarget, *, cancel=None) -> CleanTarget:
-    """统计单个清理项（供线程池并行调用）。"""
+def _dir_size(path: str, globs: tuple[str, ...] = (), cancel=None) -> tuple[int, int]:
+    target = CleanTarget("size", "", "", [path], "", globs=globs)
+    _measure(target, cancel=cancel, snapshot=False)
+    return target.size_bytes, target.file_count
+
+
+def _compress(rows):
+    return zlib.compress(json.dumps(rows, separators=(",", ":")).encode("ascii"), level=1)
+
+
+def _measure(target: CleanTarget, *, cancel=None, snapshot=True) -> CleanTarget:
     if cancel is not None and cancel.is_set():
         raise CancelledError()
+    target._ready = False
+    target._blocks.clear()
+    target.preview.clear()
+    target.protected = target.unreadable = 0
+    target.size_bytes = target.file_count = 0
     if target.key == "recycle_bin":
         target.size_bytes, target.file_count = _recycle_bin_size()
-        return target
-    total = 0
-    count = 0
-    for p in target.paths:
-        if os.path.isdir(p):
-            s, c = _dir_size(p, target.globs, cancel)
-            total += s
-            count += c
-    target.size_bytes = total
-    target.file_count = count
+    else:
+        roots = {}
+        for path in target.paths:
+            roots.setdefault(os.path.normcase(os.path.normpath(path)), os.path.normpath(path))
+        # 多个配置指向同一棵目录树时只走一次。
+        target._roots = tuple(p for p in roots.values()
+                              if not any(os.path.normcase(str(a)) in roots for a in Path(p).parents))
+        batch = []
+        for index, path, st in _candidates(target, cancel):
+            target.size_bytes += st.st_size
+            target.file_count += 1
+            if not snapshot:
+                continue
+            if len(target.preview) < 8:
+                heapq.heappush(target.preview, (st.st_size, path))
+            elif st.st_size > target.preview[0][0]:
+                heapq.heapreplace(target.preview, (st.st_size, path))
+            if target.removable:
+                rel = path[len(target._roots[index]) + 1:]
+                birth = getattr(st, "st_birthtime_ns", st.st_ctime_ns)
+                batch.append((index, rel, st.st_size, st.st_mtime_ns, birth))
+                if len(batch) == 512:
+                    target._blocks.append(_compress(batch))
+                    batch.clear()
+        if batch:
+            target._blocks.append(_compress(batch))
+        target.preview.sort(reverse=True)
+    target._ready = snapshot
     return target
 
 
-def scan(keys=None, progress=None, *, cancel=None) -> list[CleanTarget]:
-    """只读扫描白名单项的大小与文件数（多目录并行统计，比单线程快 2~3 倍）。
-
-    keys：只扫描这些 key（None 表示全部）；progress(str)：开始前回调一次说明文案。
-    """
+def scan(keys=None, progress=None, *, cancel=None, snapshot=True) -> list[CleanTarget]:
+    """按完成顺序报告进度，返回顺序始终与清理列表相同。评估时可关闭快照。"""
+    if cancel is not None and cancel.is_set():
+        raise CancelledError()
     targets = build_targets()
     if keys is not None:
         wanted = set(keys)
         targets = [t for t in targets if t.key in wanted]
-    if progress is not None:
-        progress(f"{len(targets)} 个项目")
     if targets:
-        with ThreadPoolExecutor(max_workers=min(4, len(targets))) as executor:
-            list(executor.map(partial(_measure, cancel=cancel), targets))
+        with ThreadPoolExecutor(max_workers=min(3, len(targets))) as executor:
+            jobs = [executor.submit(_measure, t, cancel=cancel, snapshot=snapshot) for t in targets]
+            for n, job in enumerate(as_completed(jobs), 1):
+                target = job.result()
+                if progress is not None:
+                    progress(f"{n}/{len(targets)} · {target.label}")
     return targets
 
 
@@ -347,135 +444,61 @@ def _empty_recycle_bin() -> bool:
         return False
 
 
-def _remove_dir(path: Path) -> tuple[int, int, int]:
-    """递归删除目录内容，返回 (释放字节, 删除项数, 跳过项数)。"""
-    freed = 0
-    removed = 0
-    skipped = 0
-    for dirpath, dirnames, files in os.walk(path, topdown=False, onerror=lambda e: None):
-        for name in files:
-            fp = Path(dirpath) / name
-            try:
-                if fp.is_symlink():
-                    continue
-                size = fp.stat().st_size
-                fp.unlink()
-                freed += size
-                removed += 1
-            except (OSError, PermissionError, FileNotFoundError):
-                skipped += 1
-        for name in dirnames:
-            dp = Path(dirpath) / name
-            try:
-                if not dp.is_symlink():
-                    dp.rmdir()
-                    removed += 1
-            except (OSError, PermissionError, FileNotFoundError):
-                skipped += 1
-    return freed, removed, skipped
-
-
-def _remove_tree_shell(path: str) -> bool:
-    """用 rd /s /q 删除整棵目录（Windows.old 这类需要管理员权限的目录）。"""
-    try:
-        subprocess.run(["cmd.exe", "/c", "rd", "/s", "/q", path], capture_output=True,
-                       timeout=600, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    except (OSError, subprocess.SubprocessError):
+def _remove_candidate(path, size, modified, birth):
+    if os.name == "nt":
+        from core.safe_delete import delete_verified
+        return delete_verified(path, size, modified, birth)
+    st = os.lstat(path)
+    if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or
+            (st.st_size, st.st_mtime_ns, getattr(st, "st_birthtime_ns", st.st_ctime_ns))
+            != (size, modified, birth) or os.path.realpath(path) != path):
         return False
-    return not os.path.isdir(path)
+    os.unlink(path)
+    return True
 
 
-def clean_target(target: CleanTarget) -> dict:
-    """清理指定目标。删除目录内文件/子目录，保留目录本身。
-
-    返回 {freed_bytes, removed_files, skipped_files, errors}
-    """
+def clean_target(target: CleanTarget, *, cancel=None, progress=None) -> dict:
+    """仅消费已扫描的文件快照。文件被替换、修改或正在写入时保留。"""
+    result = dict(freed_bytes=0, removed_files=0, skipped_files=0, errors=[])
+    if cancel is not None and cancel.is_set():
+        return result
+    if not target._ready or not target.removable or target.key == "windows_old":
+        result.update(skipped_files=target.file_count, errors=["请重新扫描或通过 Windows 存储设置管理"])
+        return result
+    target._ready = False
     if target.key == "recycle_bin":
-        size = target.size_bytes
-        ok = _empty_recycle_bin()
-        return {
-            "freed_bytes": size if ok else 0,
-            "removed_files": target.file_count if ok else 0,
-            "skipped_files": 0 if ok else target.file_count,
-            "errors": [] if ok else ["回收站清空失败，可能被其它程序占用"],
-        }
+        if (_recycle_bin_size() == (target.size_bytes, target.file_count)
+                and target.file_count and _empty_recycle_bin()):
+            result.update(freed_bytes=target.size_bytes, removed_files=target.file_count)
+        else:
+            result.update(skipped_files=target.file_count, errors=["回收站已变化或清空失败，请重新扫描"])
+        return result
 
-    if target.key == "windows_old":
-        target_dir = target.paths[0]
-        if not os.path.isdir(target_dir):
-            return {"freed_bytes": 0, "removed_files": 0, "skipped_files": 0, "errors": []}
-        if _remove_tree_shell(target_dir):
-            return {"freed_bytes": target.size_bytes, "removed_files": target.file_count,
-                    "skipped_files": 0, "errors": []}
-        return {"freed_bytes": 0, "removed_files": 0, "skipped_files": target.file_count,
-                "errors": ["删除 Windows.old 需要管理员权限（或该目录正被系统占用）"]}
-
-    freed = 0
-    removed = 0
-    skipped = 0
-    errors: list[str] = []
-
-    for base in target.paths:
-        if not os.path.isdir(base):
-            continue
-        root = Path(base)
-
-        if target.globs:  # 只删指定模式的文件，保留目录本身
-            for pattern in target.globs:
-                try:
-                    entries = list(root.glob(pattern))
-                except OSError:
-                    continue
-                for fp in entries:
-                    try:
-                        if fp.is_symlink() or not fp.is_file():
-                            continue
-                        size = fp.stat().st_size
-                        fp.unlink()
-                        freed += size
-                        removed += 1
-                    except (OSError, PermissionError, FileNotFoundError) as exc:
-                        skipped += 1
-                        if len(errors) < 6:
-                            errors.append(f"{fp.name}: {exc.__class__.__name__}")
-            continue
-
-        for entry in list(root.iterdir()):
+    for block in target._blocks:
+        for index, rel, size, modified, birth in json.loads(zlib.decompress(block)):
+            if cancel is not None and cancel.is_set():
+                return result
+            path = os.path.join(target._roots[index], rel)
             try:
-                if entry.is_symlink():
-                    continue
-                if entry.is_dir():
-                    f, r, s = _remove_dir(entry)
-                    freed += f
-                    removed += r
-                    skipped += s
-                    try:
-                        entry.rmdir()
-                    except OSError:
-                        skipped += 1
-                else:
-                    size = entry.stat().st_size
-                    entry.unlink()
-                    freed += size
-                    removed += 1
-            except (OSError, PermissionError, FileNotFoundError) as exc:
-                skipped += 1
-                if len(errors) < 6:
-                    errors.append(f"{entry.name}: {exc.__class__.__name__}")
-            except Exception as exc:  # noqa: BLE001
-                skipped += 1
-                if len(errors) < 6:
-                    errors.append(f"{entry.name}: {exc.__class__.__name__}")
-
-    return {
-        "freed_bytes": freed,
-        "removed_files": removed,
-        "skipped_files": skipped,
-        "errors": errors[:20],
-    }
+                removed = _remove_candidate(path, size, modified, birth)
+                reason = "文件已变化或受保护"
+            except OSError as exc:
+                removed = False
+                reason = "文件已移走" if isinstance(exc, FileNotFoundError) else "占用或无权限"
+            if removed:
+                result["freed_bytes"] += size
+                result["removed_files"] += 1
+            else:
+                result["skipped_files"] += 1
+                if len(result["errors"]) < 3:
+                    result["errors"].append(f"{target.label} · {reason}")
+        if progress:
+            progress(result["removed_files"] + result["skipped_files"])
+    target._blocks.clear()
+    return result
 
 
-def clean_targets(targets: list[CleanTarget], progress=None) -> dict:
+def clean_targets(targets: list[CleanTarget], progress=None, *, cancel=None) -> dict:
     """依次清理多个目标并汇总结果。
 
     progress(str)：每项开始前回调 ``"序号\t总数\t显示名"``（序号从 1 开始），
@@ -486,10 +509,15 @@ def clean_targets(targets: list[CleanTarget], progress=None) -> dict:
     summary = {"freed_bytes": 0, "removed_files": 0, "skipped_files": 0,
                "errors": [], "items": []}
     for i, t in enumerate(targets, 1):
+        if cancel is not None and cancel.is_set():
+            break
         if progress is not None:
             progress(f"{i}\t{total}\t{t.label}")
         try:
-            res = clean_target(t)
+            def update(count):
+                if progress is not None and t.file_count > 512:
+                    progress(f"{i}\t{total}\t{t.label} · {count:,}/{t.file_count:,}")
+            res = clean_target(t, cancel=cancel, progress=update)
         except Exception as exc:  # noqa: BLE001
             res = {"freed_bytes": 0, "removed_files": 0, "skipped_files": 0,
                    "errors": [f"{t.label}: {exc.__class__.__name__}"]}
@@ -498,7 +526,8 @@ def clean_targets(targets: list[CleanTarget], progress=None) -> dict:
         summary["skipped_files"] += res["skipped_files"]
         summary["errors"].extend(res["errors"])
         summary["items"].append({"key": t.key, "label": t.label, **res})
-    if progress is not None:
+    summary["cancelled"] = cancel is not None and cancel.is_set()
+    if progress is not None and not summary["cancelled"]:
         progress(f"{total}\t{total}\t完成")
     summary["errors"] = summary["errors"][:20]
     try:

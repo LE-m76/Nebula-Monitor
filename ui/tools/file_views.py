@@ -120,6 +120,10 @@ class HashView(ToolView):
         self.run_btn.setMinimumHeight(34)
         self.run_btn.clicked.connect(self.compute)
         side.body.addWidget(self.run_btn)
+        self.stop_btn = PushButton(FIF.CANCEL, "停止计算")
+        self.stop_btn.clicked.connect(self._stop_hash)
+        self.stop_btn.hide()
+        side.body.addWidget(self.stop_btn)
 
         main = Card("校验结果", icon=FIF.CERTIFICATE)
         self.pill = StatusPill("未比对", "gray")
@@ -219,6 +223,14 @@ class HashView(ToolView):
         self.value_label.setText(groups)
         self.value_label.setStyleSheet(f"color: {theme.color(key)}; background: transparent;")
 
+    def can_release(self):
+        return not self.expected.text() and not self.drop.path()
+
+    def _stop_hash(self):
+        self._pending = False
+        self._cancel.set()
+        self.stop_btn.setEnabled(False)
+
     def compute(self) -> None:
         if self._tasks:
             # 文件或算法变更时只保留最新一次请求。
@@ -242,6 +254,8 @@ class HashView(ToolView):
         self._cancel.clear()
         self.progress.setValue(0)
         self.progress.setVisible(st.st_size > 32 * 1024 * 1024)
+        self.stop_btn.setEnabled(True)
+        self.stop_btn.show()
         started = time.monotonic()
 
         def job(progress):
@@ -262,6 +276,10 @@ class HashView(ToolView):
                 self.empty.show_state(FIF.INFO, "计算失败", msg, "重试", self.compute)
 
         def finished():
+            self.stop_btn.hide()
+            self.progress.hide()
+            if self._cancel.is_set() and not self._pending:
+                self.empty.show_state(FIF.INFO, "已停止计算", os.path.basename(path), "重新计算", self.compute)
             if self._pending and not self._closing:
                 self._pending = False
                 self.compute()
@@ -410,7 +428,8 @@ class RenameView(ToolView):
             self.refresh()
 
     def can_release(self):
-        return not self.undo_plan and not self.paths
+        return not (self.undo_plan or self.paths or self._debounce.isActive()
+                    or any(edit.text() for edit in (self.search, self.replace, self.prefix, self.suffix)))
 
     def _options(self) -> dict:
         prefix = self.prefix.text().replace("{date}", datetime.now().strftime("%Y-%m-%d"))
@@ -426,13 +445,20 @@ class RenameView(ToolView):
         self.add_btn.setVisible(has)
         self.clear_btn.setVisible(has)
         self.table.setRowCount(len(self.rows))
-        for i, r in enumerate(self.rows):
-            a = QTableWidgetItem(os.path.basename(r["source"]))
-            a.setToolTip(r["source"])
-            b = QTableWidgetItem(r["name"])
-            self.table.setItem(i, 0, a)
-            self.table.setItem(i, 1, b)
-        self._paint()
+        self.table.setUpdatesEnabled(False)
+        try:
+            for i, r in enumerate(self.rows):
+                if self.table.item(i, 0) is None:
+                    self.table.setItem(i, 0, QTableWidgetItem())
+                    self.table.setItem(i, 1, QTableWidgetItem())
+                a = self.table.item(i, 0)
+                if a.toolTip() != r["source"]:
+                    a.setText(os.path.basename(r["source"]))
+                    a.setToolTip(r["source"])
+                self.table.item(i, 1).setText(r["name"])
+            self._paint()
+        finally:
+            self.table.setUpdatesEnabled(True)
         changed = sum(r["status"] == "ok" for r in self.rows)
         conflicts = sum(r["status"] in ("invalid", "duplicate", "exists") for r in self.rows)
         self.count_pill.set_state(f"{len(self.rows)} 个文件", "blue" if has else "gray")
@@ -542,11 +568,15 @@ class ListingView(ToolView):
         side.body.addSpacing(4)
         side.body.addWidget(self.run_btn)
 
+        self.stop_btn = PushButton(FIF.CANCEL, "停止读取")
+        self.stop_btn.clicked.connect(self._cancel.set)
+        self.stop_btn.hide()
+        side.body.addWidget(self.stop_btn)
         main = Card("目录树预览", icon=FIF.DOCUMENT)
         self.pill = StatusPill("未生成", "gray")
         main.head.insertWidget(main.head.indexOf(main.hint_label) + 1, self.pill)
         self.copy_btn = PushButton(FIF.COPY, "复制文本")
-        self.copy_btn.clicked.connect(lambda: copy_text(self, self._text(), "目录清单"))
+        self.copy_btn.clicked.connect(self._copy_tree)
         self.save_btn = PushButton(FIF.SAVE, "导出…")
         self.save_btn.clicked.connect(self.export)
         main.head_right.addWidget(self.copy_btn)
@@ -602,13 +632,19 @@ class ListingView(ToolView):
         self.stack.setCurrentIndex(0)
         self.state.show_state(None, "正在读取目录…", root, loading=True)
         self.pill.set_state("读取中", "blue")
+        self.stop_btn.show()
 
         def failed(msg):
+            if self._cancel.is_set():
+                self.pill.set_state("已停止", "gray")
+                self.state.show_state(FIF.FOLDER, "已停止读取", root, "重新生成", self.generate)
+                return
             self.state.show_state(FIF.INFO, "读取失败", msg, "重试", self.generate)
             self.pill.set_state("失败", "red")
         def finished():
             self.drop.setEnabled(True)
             self.recursive.setEnabled(True)
+            self.stop_btn.hide()
         self.run(lambda: file_tools.directory_tree(root, recursive, cancel=self._cancel), self._show,
                  self.run_btn, "读取中…", on_error=failed, on_finished=finished)
 
@@ -617,6 +653,7 @@ class ListingView(ToolView):
         self._sync_buttons()
         self.tree.clear()
         budget = [self.PREVIEW_LIMIT]
+        folder_icon, file_icon = FIF.FOLDER.icon(), FIF.DOCUMENT.icon()
 
         def add(parent, node):
             for child in node.get("children", []):
@@ -624,7 +661,7 @@ class ListingView(ToolView):
                     return
                 budget[0] -= 1
                 item = QTreeWidgetItem(parent, [child["name"], "" if child["dir"] else fmt_size(child["size"])])
-                item.setIcon(0, (FIF.FOLDER if child["dir"] else FIF.DOCUMENT).icon())
+                item.setIcon(0, folder_icon if child["dir"] else file_icon)
                 item.setTextAlignment(1, Qt.AlignRight | Qt.AlignVCenter)
                 item.setToolTip(0, child["name"])
                 if child["dir"]:
@@ -652,11 +689,16 @@ class ListingView(ToolView):
             notes.append(f"{data['skipped']} 项因权限不足被跳过")
         self.note.setText("；".join(notes) or "双击文件夹可展开或折叠")
 
-    def _text(self) -> str:
-        if self.data is None:
-            return ""
-        return file_tools.tree_text(self.data["tree"], self.style_seg.currentRouteKey() or "lines",
-                                    self.sizes.isChecked())
+    def can_release(self):
+        return not self.drop.path()
+
+    def _tree_options(self):
+        return self.data["tree"], self.style_seg.currentRouteKey() or "lines", self.sizes.isChecked()
+
+    def _copy_tree(self):
+        if self.data is not None:
+            self.run(file_tools.tree_text, lambda text: copy_text(self, text, "目录清单"),
+                     self.copy_btn, "生成中…", args=self._tree_options(), on_finished=self._sync_buttons)
 
     def export(self) -> None:
         if self.data is None:
@@ -665,13 +707,15 @@ class ListingView(ToolView):
         path, _ = QFileDialog.getSaveFileName(self, "导出清单", name, "文本文件 (*.txt)")
         if not path:
             return
-        try:
+        options = self._tree_options()
+
+        def write():
+            text = file_tools.tree_text(*options)
             with open(path, "w", encoding="utf-8") as f:
-                f.write(self._text())
-        except OSError as exc:
-            notify(self, "error", "导出失败", str(exc))
-            return
-        notify(self, "success", "已导出", os.path.normpath(path))
+                f.write(text)
+
+        self.run(write, lambda _: notify(self, "success", "已导出", os.path.normpath(path)),
+                 self.save_btn, "导出中…", on_finished=self._sync_buttons)
 
     def on_leave(self) -> None:
         # 大目录的树与数据不常驻内存；回来时按原选项重新生成
@@ -726,6 +770,7 @@ class OwnersView(ToolView):
         self.table.horizontalHeaderItem(1).setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.table.cellActivated.connect(
             lambda r, _c: self._goto_process(self.table.item(r, 1).text()) if self.table.item(r, 1) else None)
+        self.table.cellDoubleClicked.connect(self._open_owner)
         self.table.verticalHeader().setDefaultSectionSize(44)
         self.stack.addWidget(self.table)
         main.body.addWidget(self.stack)
@@ -733,6 +778,13 @@ class OwnersView(ToolView):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(TwoPane(side, main, side_width=330))
+
+    def can_release(self):
+        return not self.drop.path()
+
+    def _open_owner(self, row, column):
+        if column != 3 and self.table.item(row, 1):
+            self._goto_process(self.table.item(row, 1).text())
 
     def query(self) -> None:
         path = self.drop.path()
@@ -776,7 +828,7 @@ class OwnersView(ToolView):
             label = name or "未知程序"
             if service and service != "—":
                 label += f"  ·  服务 {service}"
-            items = [QTableWidgetItem(label), QTableWidgetItem(pid), QTableWidgetItem(kind)]
+            items = [QTableWidgetItem(label), QTableWidgetItem(str(pid)), QTableWidgetItem(kind)]
             items[0].setIcon(FIF.APPLICATION.icon())
             items[1].setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
             for j, it in enumerate(items):
@@ -1008,6 +1060,9 @@ class ImageView(ToolView):
     def _current(self) -> str:
         i = self.pick.currentIndex()
         return self.paths[i] if 0 <= i < len(self.paths) else ""
+
+    def can_release(self):
+        return not self.paths and not self._debounce.isActive()
 
     def _load_dims(self) -> None:
         path = self._current()

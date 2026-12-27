@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import ctypes
+import time
 from importlib import import_module
 
 from PySide6.QtCore import QEvent, Qt, QTimer, Signal
@@ -151,6 +152,14 @@ class UtilitiesPage(FeaturePage):
         # 详情页头
         self.header = ToolHeader(self.view)
         self.header.hide()
+        self._scroll_by_tool = {}
+        self._last_used = {}
+        self._active_jobs = set()
+        for key, _, title, icon, *_ in TOOLS:
+            if key in self.tools:
+                self.header.switcher.addItem(title, icon, key)
+        self.header.switcher.currentIndexChanged.connect(self._switch_tool)
+        self.header.favorite.clicked.connect(lambda: self._toggle_favorite(self.open_tool_key))
         self.back_btn = self.header.back_btn
         self.back_btn.clicked.connect(self.show_catalog)
         self.vbox.addWidget(self.header)
@@ -228,13 +237,39 @@ class UtilitiesPage(FeaturePage):
         recent = [key for key in self.recent if key not in self.favorites]
         for section, cache, keys in ((self.favorite_section, self.favorite_tiles, self.favorites),
                                      (self.recent_section, self.recent_tiles, recent)):
+            for key in set(cache) - set(keys):
+                tile = cache.pop(key)
+                self.tiles_by_key[key].remove(tile)
+                if self._return_focus is tile:
+                    self._return_focus = next(iter(self.tiles_by_key[key]), None)
+                tile.deleteLater()
             for key in keys:
                 if key not in cache:
                     cache[key] = self._make_tile(key)
             section.set_tiles([cache[key] for key in keys])
         self._update_chips()
 
+    def _switch_tool(self, index):
+        if index >= 0:
+            self.open_tool(self.header.switcher.itemData(index))
+
+    def _sync_header(self):
+        key = self.open_tool_key
+        if key is None:
+            return
+        switcher = self.header.switcher
+        switcher.blockSignals(True)
+        switcher.setCurrentIndex(switcher.findData(key))
+        switcher.blockSignals(False)
+        active = key in self.favorites
+        label = ("取消收藏" if active else "收藏") + self.meta[key][2]
+        self.header.favorite.set_on(active)
+        self.header.favorite.setAccessibleName(label)
+        self.header.favorite.setToolTip(label)
+
     def _toggle_favorite(self, key):
+        if key not in self.meta:
+            return
         if key in self.favorites:
             self.favorites.remove(key)
         else:
@@ -244,8 +279,10 @@ class UtilitiesPage(FeaturePage):
         cfg.save()
         for tile in self.tiles_by_key[key]:
             tile.set_favorite(key in self.favorites)
+        self._sync_header()
         self._sync_shortcuts()
-        self._reflow()
+        if self.current_panel is self.catalog:
+            self._reflow()
 
     def _focus_search(self):
         self.verticalScrollBar().setValue(0)
@@ -319,13 +356,24 @@ class UtilitiesPage(FeaturePage):
         self.verticalScrollBar().setValue(0)
 
     def _remember(self, key: str) -> None:
+        if self.recent and self.recent[0] == key:
+            return
         self.recent = [key, *[k for k in self.recent if k != key]][:MAX_RECENT]
         cfg = get_settings()
         cfg.recent_tools = list(self.recent)
         cfg.save()
 
     # ------------------------------------------------------------ 状态胶囊
+    def _job_changed(self, key, text):
+        if text:
+            self._active_jobs.add(key)
+        else:
+            self._active_jobs.discard(key)
+        self._update_chips()
+
     def _chip(self, key: str) -> tuple[str, str]:
+        if key in self._active_jobs:
+            return "处理中", "blue"
         if key == "awake" and self.awake.active:
             if not self.awake.total:
                 return "不限时", "amber"
@@ -347,12 +395,13 @@ class UtilitiesPage(FeaturePage):
         return "", "gray"
 
     def _update_chips(self, *_):
+        if self.open_tool_key:
+            self.header.set_chip(*self._chip(self.open_tool_key))
+            return
         for key, tiles in getattr(self, "tiles_by_key", {}).items():
             text, kind = self._chip(key)
             for t in tiles:
                 t.set_chip(text, kind)
-        if self.open_tool_key:
-            self.header.set_chip(*self._chip(self.open_tool_key))
 
     # ------------------------------------------------------------ 导航
     def open_tool(self, key):
@@ -379,10 +428,12 @@ class UtilitiesPage(FeaturePage):
             klass = getattr(import_module(module), cls)
             panel = klass(self.view) if key == "convert" else klass(self, self.view)
             self.panels[key] = panel
+            panel.chip_changed.connect(lambda text, _tone, k=key: self._job_changed(k, text))
             if key == "rename":
                 self.rename_table = panel.table   # 兼容旧接口
         self.open_tool_key = key
         self.header.set_tool(key, title, icon, description)
+        self._sync_header()
         self._set_catalog_chrome(False)
         self._show_panel(panel)
         self._remember(key)
@@ -390,6 +441,13 @@ class UtilitiesPage(FeaturePage):
         self.back_btn.setFocus()
         if hasattr(panel, "on_enter"):
             panel.on_enter()
+        if self._scroll_by_tool.get(key):
+            QTimer.singleShot(0, self, lambda: self._restore_position(key))
+
+    def _restore_position(self, key):
+        if self.open_tool_key == key:
+            size, position = self._scroll_by_tool[key]
+            self.verticalScrollBar().setValue(position if size == self.viewport().size() else 0)
 
     def show_catalog(self):
         self._leave_current()
@@ -413,6 +471,9 @@ class UtilitiesPage(FeaturePage):
 
     def _leave_current(self) -> None:
         panel = self.current_panel
+        if self.open_tool_key:
+            self._last_used[self.open_tool_key] = time.monotonic()
+            self._scroll_by_tool[self.open_tool_key] = (self.viewport().size(), self.verticalScrollBar().value())
         if panel is not None and panel is not self.catalog and hasattr(panel, "on_leave"):
             panel.on_leave()
 
@@ -453,6 +514,7 @@ class UtilitiesPage(FeaturePage):
                 for tile in tiles:
                     tile.set_favorite(key in self.favorites)
             self._sync_shortcuts()
+            self._sync_header()
             self._reflow()
         if self._left_page or self.current_panel is None:
             self._left_page = False
@@ -506,6 +568,26 @@ class UtilitiesPage(FeaturePage):
         self._update_chips()
 
     # ------------------------------------------------------------ 生命周期
+    def release_idle_tools(self, now, timeout):
+        """即便其他工具有翻译草稿或计时任务，也可回收空闲且无输入的详情页。"""
+        released = 0
+        for key, panel in list(self.panels.items()):
+            if key == self.open_tool_key or now - self._last_used.get(key, now) < timeout:
+                continue
+            if key in self._active_jobs or getattr(panel, "_tasks", None) or getattr(panel, "_workers", None):
+                continue
+            if not hasattr(panel, "can_release") or not panel.can_release():
+                continue
+            self._last_used.pop(key, None)
+            self._scroll_by_tool.pop(key, None)
+            del self.panels[key]
+            if key == "rename":
+                del self.rename_table
+            panel.shutdown()
+            panel.deleteLater()
+            released += 1
+        return released
+
     def _views(self):
         return [p for p in self.panels.values()]
 

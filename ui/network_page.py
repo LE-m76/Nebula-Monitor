@@ -623,6 +623,12 @@ class NetworkPage(FeaturePage):
         super().__init__('network', '网络', '查看实时流量与连接，并诊断和测试当前网络', parent)
         self.sampler = shared_sampler()
         self.rows, self.links, self.filtered = [], [], []
+        self._search_index = []
+        self._adapter_names = ()
+        self._filter_timer = QTimer(self)
+        self._filter_timer.setSingleShot(True)
+        self._filter_timer.setInterval(110)
+        self._filter_timer.timeout.connect(self._filter)
         self.active_section = "monitor"
         self._down_hist: deque[float] = deque(maxlen=self.HISTORY)
         self._up_hist: deque[float] = deque(maxlen=self.HISTORY)
@@ -712,6 +718,11 @@ class NetworkPage(FeaturePage):
         self.show_all.setOnText("")
         self.show_all.setOffText("")
         self.show_all.checkedChanged.connect(lambda _=None: self._render_adapters())
+        self.copy_adapter = PushButton(FIF.COPY, "复制地址")
+        self.copy_adapter.setToolTip("复制所选网卡的 IPv4 和 IPv6 地址，不含 MAC 地址")
+        self.copy_adapter.setEnabled(False)
+        self.copy_adapter.clicked.connect(self._copy_addresses)
+        c.head_right.addWidget(self.copy_adapter)
         c.head_right.addWidget(show_all)
         c.head_right.addWidget(self.show_all)
         self.adapters = AdapterList()
@@ -738,9 +749,13 @@ class NetworkPage(FeaturePage):
         bar = QHBoxLayout()
         bar.setSpacing(10)
         self.search = SearchLineEdit()
-        self.search.setPlaceholderText('搜索程序、PID、IP 或端口')
-        self.search.textChanged.connect(self._filter)
-        QShortcut(QKeySequence.Find, c, self._focus_search, context=Qt.WidgetWithChildrenShortcut)
+        self.search.setPlaceholderText("程序、PID、IP 或端口  Ctrl+F")
+        self.search.setAccessibleName("筛选网络连接")
+        self.search.textChanged.connect(self._queue_filter)
+        self.search.returnPressed.connect(self._filter)
+        self.search.searchSignal.connect(self._filter)
+        QShortcut(QKeySequence.Find, c, self._focus_search)
+        QShortcut(QKeySequence(Qt.Key_Escape), c, self._clear_filters)
         bar.addWidget(self.search, 1)
         self.proto = ComboBox()
         self.proto.addItems(["全部协议", "TCP", "UDP"])
@@ -783,6 +798,10 @@ class NetworkPage(FeaturePage):
         self.links_empty.setAlignment(Qt.AlignCenter)
         self.links_empty.setMinimumHeight(120)
         c.body.addWidget(self.links_empty)
+        self.clear_filters = PushButton("清空筛选")
+        self.clear_filters.clicked.connect(self._clear_filters)
+        self.clear_filters.hide()
+        c.body.addWidget(self.clear_filters, 0, Qt.AlignHCenter)
         self.connections.hide()
         lay.addWidget(c)
 
@@ -894,6 +913,8 @@ class NetworkPage(FeaturePage):
                 self.build_tools()
             else:
                 return
+        if self._filter_timer.isActive():
+            self._filter()
         self.active_section = key
         for name, box in self.sections.items():
             box.setVisible(name == key)
@@ -916,9 +937,14 @@ class NetworkPage(FeaturePage):
 
     def hideEvent(self, e):
         self.connection_timer.stop()
+        self._filter_timer.stop()
         # 连接列表随时可以重新读取：隐藏时释放，减少常驻内存
         if "links" in self.sections:
             self.links, self.filtered = [], []
+            self._search_index.clear()
+            self.clear_filters.hide()
+            self.links_count.clear()
+            self.copy_link.setEnabled(False)
             self.connections.setRowCount(0)
             self.connections.hide()
             self.links_empty.setText("正在读取网络连接…")
@@ -927,6 +953,7 @@ class NetworkPage(FeaturePage):
 
     def shutdown(self):
         self.connection_timer.stop()
+        self._filter_timer.stop()
 
     def update_data(self, _data):
         """主窗口每次轮询调用（仅本页可见时）：借此节拍采样网卡流量。"""
@@ -935,21 +962,32 @@ class NetworkPage(FeaturePage):
 
     # ============================================================ 流量采样
     def refresh(self):
+        if self.active_section == "links":
+            self.refresh_connections()
+            return
+        if self.active_section != "monitor":
+            return
         if any(getattr(w, '_network_sample', False) for w in self._tasks):
             return
         w = self.run(self.sampler.sample, self._show_adapters, on_error=self._sample_failed)
         w._network_sample = True
 
     def _sample_failed(self, message):
+        if not self.isVisible() or self.active_section != "monitor":
+            return
+        self._reset_rates()
         self.adapter_empty.setText("无法读取网卡信息：" + _strip_error(message))
         self.adapter_empty.show()
 
     def _show_adapters(self, rows):
+        if not self.isVisible() or self.active_section != "monitor":
+            return
         self.rows = rows
         names = ['全部网卡'] + [r['name'] for r in rows if r['active'] or not r['virtual']]
         if self.select.currentText() not in names and self.select.currentIndex() > 0:
             names.append(self.select.currentText())
-        if names != [self.select.itemText(i) for i in range(self.select.count())]:
+        if tuple(names) != self._adapter_names:
+            self._adapter_names = tuple(names)
             current = self.select.currentText()
             self.select.blockSignals(True)
             self.select.clear()
@@ -963,9 +1001,11 @@ class NetworkPage(FeaturePage):
         received = sum(r['received'] for r in selected)
         sent = sum(r['sent'] for r in selected)
 
-        if self.sampler.gap:
-            # 刚打开或长时间隐藏后：重建基线，旧曲线已不连续
-            self._clear_history()
+        if self.sampler.gap or not selected:
+            # 刚打开或长时间隐藏后，清除断档前的速率和峰值。
+            self._reset_rates()
+            if not selected:
+                self.chart.set_placeholder("所选网卡不可用，请检查设备或切换到其他网卡")
         else:
             self._down_hist.append(down)
             self._up_hist.append(up)
@@ -982,6 +1022,7 @@ class NetworkPage(FeaturePage):
             span = round(interval * (self.HISTORY - 1))
             self.axis_left.setText(f"{span} 秒前")
         self._show_totals(received, sent)
+        self.copy_adapter.setEnabled(bool(self._addresses()))
         self._render_adapters()
 
     def _show_totals(self, received: float, sent: float) -> None:
@@ -995,10 +1036,10 @@ class NetworkPage(FeaturePage):
             if total:
                 share = part / total * 100
                 tile.bar.set_value(share)
-                text = f"占本次会话 {share:.0f}% · 已统计 {fmt_duration(elapsed)}"
+                text = f"占比 {share:.0f}% · {fmt_duration(elapsed)}"
             else:
                 text = f"自 {since} 起统计 · 暂无流量"
-            if tile.sub.text() != text:
+            if tile.sub.fullText() != text:
                 tile.sub.setText(text)
 
     def _render_adapters(self):
@@ -1016,13 +1057,27 @@ class NetworkPage(FeaturePage):
         self.adapter_empty.setVisible(not rows)
         if not rows:
             self.adapter_empty.setText("没有已连接的物理网卡，打开右上角开关可查看全部网卡"
-                                       if self.rows else "正在读取网卡信息…")
+                                       if self.rows else "未发现可用网卡，请检查网络设备后按 F5 刷新")
 
     def _selected(self):
         if self.select.currentIndex() <= 0:
             physical = [r for r in self.rows if not r['virtual']]
             return physical or [r for r in self.rows if r['kind'] != '回环']
         return [r for r in self.rows if r['name'] == self.select.currentText()]
+
+    def _addresses(self):
+        lines = []
+        for row in self._selected():
+            addresses = [*row["ipv4"], *row["ipv6"]]
+            if addresses:
+                lines.append(row["name"] + "  " + "  ".join(addresses))
+        return lines
+
+    def _copy_addresses(self):
+        lines = self._addresses()
+        if lines:
+            QApplication.clipboard().setText("\n".join(lines))
+            notify(self, "success", "已复制网卡地址", duration=1400)
 
     def _clear_history(self):
         self._down_hist.clear()
@@ -1031,23 +1086,40 @@ class NetworkPage(FeaturePage):
         self.tile_down.trend.clear()
         self.tile_up.trend.clear()
 
-    def _adapter_changed(self):
+    def _reset_rates(self):
         self._clear_history()
         self.chart.set_placeholder("正在采样所选网卡…")
+        self.axis_left.clear()
         for tile in (self.tile_down, self.tile_up):
             tile.set_pending(True)
         self.legend_down.set_text("—")
         self.legend_up.set_text("—")
+
+    def _adapter_changed(self):
+        self._reset_rates()
+        self.copy_adapter.setEnabled(bool(self._addresses()))
         if self.rows:
             # 立即用上一帧刷新累计值与列表，速率等下一次采样
-            self.rows = list(self.rows)
             selected = self._selected()
             self._show_totals(sum(r['received'] for r in selected), sum(r['sent'] for r in selected))
 
     # ============================================================ 网络连接
+    def _clear_filters(self):
+        self.search.clear()
+        self.proto.setCurrentIndex(0)
+        self.state_filter.setCurrentIndex(0)
+        self._focus_search()
+
+    def _queue_filter(self, text):
+        if text and len(self.links) > 150:
+            self._filter_timer.start()
+        else:
+            self._filter()
+
     def _focus_search(self):
         self.search.setFocus()
         self.search.selectAll()
+        self.ensureWidgetVisible(self.search)
 
     def _selected_link(self):
         selected = self.connections.selectionModel().selectedRows()
@@ -1087,7 +1159,11 @@ class NetworkPage(FeaturePage):
             return
         # 活跃连接排在前面，其次是监听端口，UDP 无状态端点最后
         rows.sort(key=lambda r: (STATE_RANK.get(r[5], 2), r[0].casefold(), r[3]))
-        self.links = rows
+        if rows != self.links:
+            self.links = rows
+            self._search_index = [
+                " ".join((*row, CONN_STATES.get(row[5], ("",))[0])).casefold() for row in rows
+            ]
         counts = {}
         for r in rows:
             for i, (_name, states) in enumerate(STATE_FILTERS):
@@ -1100,21 +1176,34 @@ class NetworkPage(FeaturePage):
         self._filter()
 
     def _filter(self, *_):
-        term = self.search.text().strip().casefold()
+        self._filter_timer.stop()
+        words = self.search.text().casefold().split()
         proto = self.proto.currentText()
         states = STATE_FILTERS[max(0, self.state_filter.currentIndex())][1]
         out = []
-        for r in self.links:
+        for index, r in enumerate(self.links):
             if proto != "全部协议" and r[2] != proto:
                 continue
             if states is not None and r[5] not in states:
                 continue
-            if term and term not in " ".join(r[:5] + [CONN_STATES.get(r[5], ("",))[0]]).casefold():
+            if words and not all(word in self._search_index[index] for word in words):
                 continue
             out.append(r)
+        self.clear_filters.setVisible(bool(self.links) and not out)
+        if out != self.filtered:
+            self._update_table(out)
+        total = len(self.links)
+        self.links_count.setText(f"显示 {len(out)} / {total} 条" if len(out) != total else f"共 {total} 条")
+        self.connections.setVisible(bool(out))
+        self.links_empty.setVisible(not out)
+        if not out:
+            self.links_empty.setText("没有符合筛选条件的连接" if self.links else "当前没有网络连接")
+
+    def _update_table(self, out):
         selected = self._selected_link()
-        self.filtered = out
+        previous, self.filtered = self.filtered, out
         t = self.connections
+        scroll = t.verticalScrollBar().value()
         t.setUpdatesEnabled(False)
         try:
             t.clearSelection()
@@ -1122,6 +1211,8 @@ class NetworkPage(FeaturePage):
             right = Qt.AlignRight | Qt.AlignVCenter
             mono = num_font(13)
             for i, r in enumerate(out):
+                if i < len(previous) and previous[i] == r:
+                    continue
                 set_cell(t, i, 0, r[0])
                 set_cell(t, i, 1, r[1], align=right, font=mono)
                 set_cell(t, i, 2, r[2])
@@ -1131,14 +1222,12 @@ class NetworkPage(FeaturePage):
                 set_cell(t, i, 5, "", paint=r[5], tip=f"{label}（{r[5]}）")
             if selected in out:
                 t.selectRow(out.index(selected))
+                t.verticalScrollBar().setValue(scroll)
+            elif selected is not None:
+                t.setCurrentCell(-1, -1)
         finally:
             t.setUpdatesEnabled(True)
-        total = len(self.links)
-        self.links_count.setText(f"显示 {len(out)} / {total} 条" if len(out) != total else f"共 {total} 条")
-        t.setVisible(bool(out))
-        self.links_empty.setVisible(not out)
-        if not out:
-            self.links_empty.setText("没有符合筛选条件的连接" if self.links else "当前没有网络连接")
+        self._link_selection_changed()
 
     def _goto_process(self, row, column):
         if not 0 <= row < len(self.filtered):

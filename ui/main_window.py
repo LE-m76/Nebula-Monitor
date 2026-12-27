@@ -239,9 +239,14 @@ class MainWindow(FluentWindow):
         self._build_titlebar_tools()
         self._jump_shortcut = QShortcut(QKeySequence("Ctrl+K"), self, activated=self._quick_jump)
 
+        self._refresh_shortcut = QShortcut(QKeySequence("F5"), self, activated=self._refresh_page)
+        self._settings_shortcut = QShortcut(QKeySequence("Ctrl+,"), self,
+                                            activated=lambda: self.goto("settings"))
+
         # ---- 采集 ----
         self.poller = StatsPoller(interval_ms=self.cfg.refresh_ms)
         self.poller.stats_ready.connect(self._on_stats)
+        self.poller.pause_hidden_pages = self.cfg.pause_when_hidden
 
         # 每分钟回收一次长时间未访问的页面
         self._gc_timer = QTimer(self)
@@ -340,6 +345,41 @@ class MainWindow(FluentWindow):
                 self.jump_btn.setText(text)
             self.live.setVisible(self.width() >= 800)
 
+    def _refresh_page(self):
+        if self._closing or QApplication.activeModalWidget():
+            return
+        current = self.stackedWidget.currentWidget()
+        page = current.page
+        if page is None:
+            return
+        route = current.objectName()
+        if route == "overview":
+            if self._paused:
+                notify(self, "info", "监控已暂停", "继续监控后即可刷新")
+            else:
+                self.poller.refresh()
+        elif route == "storage":
+            if page._scan_job is None:
+                if page._view_name == "start":
+                    if not page._tasks:
+                        page._load_drives()
+                else:
+                    page.rescan_current()
+        elif route == "clean":
+            page.scan()
+        elif route == "optimize":
+            page.refresh_btn.click()
+        elif route == "tools":
+            panel = page.current_panel
+            if page.open_tool_key == "audio":
+                panel.load()
+            elif page.open_tool_key == "owners":
+                panel.query()
+            elif page.open_tool_key == "topmost":
+                panel.sync()
+        elif callable(getattr(page, "refresh", None)):
+            page.refresh()
+
     def _quick_jump(self):
         if self._closing or QApplication.activeModalWidget():
             return
@@ -426,6 +466,9 @@ class MainWindow(FluentWindow):
 
     def _sync_floating_actions(self, visible):
         self.floating_btn.setText("隐藏浮窗" if visible else "性能浮窗")
+        tools = self.page("tools")
+        if tools is not None:
+            tools._update_chips()
         if hasattr(self, "act_floating"):
             self.act_floating.setText("隐藏性能浮窗" if visible else "显示性能浮窗")
 
@@ -517,6 +560,9 @@ class MainWindow(FluentWindow):
         hidden_long = (self._hidden_since is not None
                        and now - self._hidden_since >= self.HIDDEN_RELEASE_SECONDS)
         released = 0
+        tools = self.page("tools")
+        if tools is not None:
+            released += tools.release_idle_tools(now, self.HIDDEN_RELEASE_SECONDS if hidden_long else self.PAGE_IDLE_SECONDS)
         for lp in self.lazy:
             if lp.page is None or lp.objectName() == "overview":
                 continue
@@ -584,21 +630,25 @@ class MainWindow(FluentWindow):
     def _on_stats(self, data: dict) -> None:
         if self._paused or self._closing:
             return
-        self._last_data = data
-        if self.floating is not None and self.floating.isVisible():
-            self.floating.update_data(data)
+        lightweight = data.get("lightweight", False)
+        if not lightweight:
+            self._last_data = data
+            if self.floating is not None and self.floating.isVisible():
+                self.floating.update_data(data)
 
         if self.tray is not None:
-            disk = data["disks"][0].percent if data.get("disks") else 0
+            drive = os.environ.get("SystemDrive", "C:").upper()
+            disk = next((d.percent for d in data.get("disks", ()) if d.mount.upper().startswith(drive)), None)
+            disk_text = "—" if disk is None else f"{disk:.0f}%"
             self.tray.setToolTip(
                 f"Nebula Monitor\nCPU {data['cpu'].percent:.0f}%　"
-                f"内存 {data['mem'].percent:.0f}%　磁盘 {disk:.0f}%"
+                f"内存 {data['mem'].percent:.0f}%　系统盘 {disk_text}"
             )
 
         self._check_alerts(data)
         self._maybe_auto_clean(data["mem"].percent)
 
-        if not self.isVisible() and self.cfg.pause_when_hidden:
+        if lightweight or (not self.isVisible() and self.cfg.pause_when_hidden):
             return
         # 概览需要连续曲线：一旦创建就始终喂数据；其它页只在可见时更新
         current = self.stackedWidget.currentWidget()
@@ -649,6 +699,7 @@ class MainWindow(FluentWindow):
     # ================================================================ 操作
     def _toggle_pause(self) -> None:
         self._paused = not self._paused
+        self._alert_since.clear()
         self.poller.set_paused(self._paused)
         self.pause_btn.setIcon(FIF.PLAY if self._paused else FIF.PAUSE)
         self.live.set_state(not self._paused, self.cfg.refresh_ms)
@@ -724,6 +775,7 @@ class MainWindow(FluentWindow):
         except Exception:
             pass
         self.setWindowOpacity(self.cfg.window_opacity / 100.0)
+        self.poller.pause_hidden_pages = self.cfg.pause_when_hidden
         self.poller.set_interval(self.cfg.refresh_ms)
         self.live.set_state(not self._paused, self.cfg.refresh_ms)
         self._sync_capture_key()

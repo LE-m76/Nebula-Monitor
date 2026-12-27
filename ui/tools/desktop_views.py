@@ -149,6 +149,9 @@ class ColorView(ToolView):
         side = Card("取色", icon=FIF.PALETTE, spacing=12)
         self.swatch = Swatch(radius=12)
         self.swatch.setMinimumHeight(150)
+        self.swatch.clicked.connect(lambda value: copy_text(self, value, "HEX"))
+        self.swatch.setCursor(Qt.PointingHandCursor)
+        self.swatch.setFocusPolicy(Qt.StrongFocus)
         side.body.addWidget(self.swatch)
         self.pick_btn = PrimaryPushButton(FIF.EDIT, "开始取色")
         self.pick_btn.setMinimumHeight(34)
@@ -167,7 +170,7 @@ class ColorView(ToolView):
         side.body.addWidget(self.input)
 
         main = Card("颜色值", icon=FIF.CODE, spacing=12)
-        self.rows = {k: CopyRow(k, f"{k} 颜色值") for k in ("HEX", "RGB", "HSL", "CSS")}
+        self.rows = {k: CopyRow(k, f"{k} 颜色值") for k in ("HEX", "RGB", "HSL", "CSS", "HSV")}
         for r in self.rows.values():
             main.body.addWidget(r)
         main.body.addWidget(hline())
@@ -213,9 +216,11 @@ class ColorView(ToolView):
         hex_value = c.name().upper()
         h, l, s = colorsys.rgb_to_hls(c.redF(), c.greenF(), c.blueF())
         self.swatch.set_color(hex_value)
+        self.swatch.setToolTip(f"{hex_value} · 点击复制 HEX")
         self.rows["HEX"].set_value(hex_value)
         self.rows["RGB"].set_value(f"{c.red()}, {c.green()}, {c.blue()}")
         self.rows["HSL"].set_value(f"{round(h * 360)}°, {round(s * 100)}%, {round(l * 100)}%")
+        self.rows["HSV"].set_value(f"{max(0, c.hsvHue())}°, {c.hsvSaturationF():.0%}, {c.valueF():.0%}")
         self.rows["CSS"].set_value(f"rgb({c.red()} {c.green()} {c.blue()})")
         if remember:
             self.recent = [hex_value, *[x for x in self.recent if x != hex_value]][: self.MAX_RECENT]
@@ -246,10 +251,9 @@ class ColorView(ToolView):
         self._render_recent()
 
     def _input_changed(self, text) -> None:
-        bad = bool(text.strip()) and parse_color(text) is None
-        if hasattr(self.input, "setError"):
-            self.input.setError(bad)
         c = parse_color(text)
+        if hasattr(self.input, "setError"):
+            self.input.setError(bool(text.strip()) and c is None)
         if c is not None:
             self.set_color(c, remember=False)
 
@@ -365,7 +369,7 @@ class AwakeView(ToolView):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(TwoPane(side, main, side_width=340))
-        self.svc.changed.connect(self.sync)
+        self.svc.changed.connect(self._sync_visible)
         self.chips.selected.connect(self._update_preview)
         self.custom.valueChanged.connect(self._update_preview)
         self.sync()
@@ -400,6 +404,14 @@ class AwakeView(ToolView):
                 self.svc.start(self.svc.remaining() + 30 * 60, self.svc.display)
             except RuntimeError as exc:
                 notify(self, "error", "延长失败", str(exc))
+
+    def _sync_visible(self):
+        if self.isVisible():
+            self.sync()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.sync()
 
     def sync(self) -> None:
         s = self.svc
@@ -497,7 +509,7 @@ class ReminderView(ToolView):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(TwoPane(side, main, side_width=340))
-        self.svc.changed.connect(self.sync)
+        self.svc.changed.connect(self._sync_visible)
         self.chips.selected.connect(self._update_preview)
         self.custom.valueChanged.connect(self._update_preview)
         self.sync()
@@ -518,6 +530,14 @@ class ReminderView(ToolView):
             s.pause()
         else:
             s.start(self._seconds(), self.text.text().strip() or "倒计时结束", self.repeat_sw.isChecked())
+
+    def _sync_visible(self):
+        if self.isVisible():
+            self.sync()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.sync()
 
     def sync(self) -> None:
         s = self.svc
@@ -640,17 +660,26 @@ class AudioView(ToolView):
         if self.busy():
             return
         from core import windows_tools
-        self.stack.setCurrentIndex(0)
-        self.state.show_state(None, "正在读取音频设备…", loading=True)
+        if not getattr(self, "devices", None):
+            self.stack.setCurrentIndex(0)
+            self.state.show_state(None, "正在读取音频设备…", loading=True)
+        self.list_box.setEnabled(False)
         self.pill.set_state("加载中", "gray")
 
         def failed(msg):
+            self.stack.setCurrentIndex(0)
             self.pill.set_state("读取失败", "red")
             self.state.show_state(FIF.INFO, "无法读取音频设备", msg, "重试", self.load)
         self.run(windows_tools.audio_devices, self.show_devices, self.refresh_btn, on_error=failed)
 
     def show_devices(self, devices) -> None:
-        self.devices = sorted(devices, key=lambda d: (not d.get("default"), (d.get("name") or "").casefold()))
+        self.list_box.setEnabled(True)
+        updated = sorted(devices, key=lambda d: (not d.get("default"), (d.get("name") or "").casefold()))
+        if updated and updated == getattr(self, "devices", None):
+            self.pill.set_state(f"{len(updated)} 个设备", "blue")
+            self.stack.setCurrentIndex(1)
+            return
+        self.devices = updated
         while self.list_lay.count():
             w = self.list_lay.takeAt(0).widget()
             if w is not None:
@@ -839,6 +868,7 @@ class TopmostView(ToolView):
         ic.setFixedSize(18, 18)
         lay.addWidget(ic)
         title = ElidedStrongLabel(window_title(hwnd) or f"窗口 0x{hwnd:X}")
+        title.setToolTip(title.fullText())
         lay.addWidget(title, 1)
         btn = TransparentPushButton(FIF.UNPIN, "取消置顶")
         btn.clicked.connect(lambda: self.unpin(hwnd))

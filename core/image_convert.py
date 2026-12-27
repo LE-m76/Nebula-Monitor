@@ -32,29 +32,50 @@ class ConvertResult:
     error: str = ""
 
 
+def iter_images(paths, recursive=True, cancel=None):
+    """单次枚举获取文件路径及大小，避免目录联接点循环。"""
+    seen = set()
+    for source in paths:
+        pending = [os.path.abspath(source)]
+        while pending:
+            if cancel is not None and cancel.is_set():
+                return
+            path = pending.pop()
+            try:
+                if os.path.islink(path) or (hasattr(os.path, "isjunction") and os.path.isjunction(path)):
+                    continue
+                if os.path.isdir(path):
+                    with os.scandir(path) as entries:
+                        for entry in entries:
+                            if cancel is not None and cancel.is_set():
+                                return
+                            try:
+                                st = entry.stat(follow_symlinks=False)
+                                if getattr(st, "st_file_attributes", 0) & 0x400 or entry.is_symlink():
+                                    continue
+                                if entry.is_dir(follow_symlinks=False):
+                                    if recursive:
+                                        pending.append(entry.path)
+                                    continue
+                                if os.path.splitext(entry.name)[1].lower() not in SUPPORTED_INPUT:
+                                    continue
+                                key = os.path.normcase(entry.path)
+                                if key not in seen and entry.is_file(follow_symlinks=False):
+                                    seen.add(key)
+                                    yield entry.path, st.st_size
+                            except OSError:
+                                continue
+                elif os.path.splitext(path)[1].lower() in SUPPORTED_INPUT and os.path.isfile(path):
+                    key = os.path.normcase(path)
+                    if key not in seen:
+                        seen.add(key)
+                        yield path, os.path.getsize(path)
+            except OSError:
+                continue
+
+
 def collect_images(paths: list[str], recursive: bool = True) -> list[str]:
-    """展开目录，收集受支持的图片文件。"""
-    found: list[str] = []
-    for p in paths:
-        if os.path.isdir(p):
-            for dirpath, _dirs, files in os.walk(p):
-                for name in files:
-                    if os.path.splitext(name)[1].lower() in SUPPORTED_INPUT:
-                        found.append(os.path.join(dirpath, name))
-                if not recursive:
-                    break
-        elif os.path.isfile(p):
-            if os.path.splitext(p)[1].lower() in SUPPORTED_INPUT:
-                found.append(p)
-    # 去重并保持顺序
-    seen: set[str] = set()
-    unique = []
-    for f in found:
-        key = os.path.normcase(f)
-        if key not in seen:
-            seen.add(key)
-            unique.append(f)
-    return unique
+    return [path for path, _ in iter_images(paths, recursive)]
 
 
 def _unique_path(dst: str) -> str:

@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import json
 from datetime import datetime
+from itertools import pairwise
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor, QFont
+from PySide6.QtGui import QColor, QFont, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QFileDialog, QHBoxLayout, QHeaderView, QTableWidgetItem, QVBoxLayout, QWidget,
+    QApplication, QFileDialog, QHBoxLayout, QHeaderView, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 from qfluentwidgets import CaptionLabel, ComboBox, FluentIcon as FIF, PushButton
 
@@ -40,7 +41,7 @@ def summarize(rows) -> dict:
         out[key] = (sum(vals) / len(vals), max(vals)) if vals else None
     up = down = 0.0
     if len(rows) >= 2:
-        for a, b in zip(rows, rows[1:]):
+        for a, b in pairwise(rows):
             dt = b[0] - a[0]
             # 后台最长采样间隔为 30 秒，间断期间没有可用于积分的速率。
             if not 0 < dt <= 60:
@@ -60,7 +61,7 @@ def describe_clean(text: str) -> str:
         return str(text)
     if not isinstance(data, dict):
         return str(text)
-    parts = []
+    parts = ["已停止"] if data.get("cancelled") else []
     if "removed_files" in data:
         parts.append(f'删除 {data["removed_files"]} 项')
     skipped = data.get("skipped_files", data.get("skipped", 0))
@@ -231,6 +232,13 @@ class HistoryPage(FeaturePage):
                 align = Qt.AlignRight if col in right else Qt.AlignLeft
                 item.setTextAlignment(align | Qt.AlignVCenter)
         t._right_cols = set(right)
+        def copy_selected():
+            row = t.currentRow()
+            if row >= 0:
+                text = "\t".join(t.item(row, j).text() for j in range(t.columnCount()))
+                QApplication.clipboard().setText(text)
+        QShortcut(QKeySequence.Copy, t, copy_selected, context=Qt.WidgetWithChildrenShortcut)
+        t.setToolTip("选中一行后按 Ctrl+C 复制")
 
     @staticmethod
     def _fill(t, rows) -> None:
@@ -241,6 +249,12 @@ class HistoryPage(FeaturePage):
             t.setRowCount(len(rows))
             for i, row in enumerate(rows):
                 for j, value in enumerate(row):
+                    item = t.item(i, j)
+                    if item is not None:
+                        if item.text() != str(value):
+                            item.setText(str(value))
+                            item.setToolTip(str(value))
+                        continue
                     item = QTableWidgetItem(str(value))
                     item.setToolTip(str(value))
                     if j in right:
@@ -366,12 +380,12 @@ class HistoryPage(FeaturePage):
         path, _ = QFileDialog.getSaveFileName(self, f"导出{label}记录", filename, "CSV (*.csv)")
         if path:
             def write():
-                values = []
-                for row in rows:
-                    stamp = datetime.fromtimestamp(row[0]).isoformat(timespec="seconds")
-                    data = [row[1], row[2], describe_clean(row[3])] if label == "清理" else row[1:]
-                    values.append([stamp, *data])
-                records.export_csv(path, headers, values)
+                def values():
+                    for row in rows:
+                        stamp = datetime.fromtimestamp(row[0]).isoformat(timespec="seconds")
+                        data = [row[1], row[2], describe_clean(row[3])] if label == "清理" else row[1:]
+                        yield [stamp, *data]
+                records.export_csv(path, headers, values())
 
             def complete():
                 self._exporting.discard(button)

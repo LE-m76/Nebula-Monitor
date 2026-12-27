@@ -8,6 +8,8 @@
 from __future__ import annotations
 
 import time
+from bisect import bisect_left
+from itertools import pairwise
 from datetime import datetime
 
 from PySide6.QtCore import Qt, QPointF, QRectF, Signal
@@ -46,6 +48,9 @@ class TimeChart(QWidget):
         self._empty_title = "数据不足，再等几分钟"
         self._empty_text = "性能数据每 15 秒记录一次，积累几个采样后会在这里画出曲线"
         self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setAccessibleName("历史采样曲线，按左右键查看相邻读数")
+        self.setToolTip("移动鼠标或按左右键查看读数，Home / End 跳到首尾")
         self.setMinimumHeight(240)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         qconfig.themeChanged.connect(self.update)
@@ -64,6 +69,7 @@ class TimeChart(QWidget):
 
     def set_data(self, times: list[float], columns: list[list]) -> None:
         self._times = list(times)
+        self._gap = self._gap_limit()
         self._cols = [list(c) for c in columns]
         self._bins_key = None
         self._hover = None
@@ -91,7 +97,7 @@ class TimeChart(QWidget):
         ts = self._times
         if len(ts) < 3:
             return float("inf")
-        diffs = sorted(b - a for a, b in zip(ts, ts[1:]))
+        diffs = sorted(b - a for a, b in pairwise(ts))
         median = diffs[len(diffs) // 2]
         return max(90.0, median * 4)
 
@@ -106,7 +112,7 @@ class TimeChart(QWidget):
         width = (t1 - t0) / nb
         bins: dict[int, dict] = {}
         for i, t in enumerate(self._times):
-            k = min(nb - 1, int((t - t0) / width)) if width > 0 else 0
+            k = i if n <= nb else min(nb - 1, int((t - t0) / width))
             b = bins.get(k)
             if b is None:
                 b = bins[k] = dict(first=t, last=t, tsum=0.0, n=0, vals=[None] * len(self._cols))
@@ -196,7 +202,7 @@ class TimeChart(QWidget):
             last_right = x + w / 2
 
         bins = self._binned(rect)
-        gap = self._gap_limit()
+        gap = self._gap
         p.save()
         p.setClipRect(rect.adjusted(-3, -4, 3, 1))
         for s in reversed(range(len(self._series))):
@@ -327,10 +333,30 @@ class TimeChart(QWidget):
         if not bins or x < rect.left() - 6 or x > rect.right() + 6:
             idx = None
         else:
-            idx = min(range(len(bins)), key=lambda i: abs(self._x(rect, bins[i]["t"]) - x))
+            t0, t1 = self._span()
+            target = t0 + (x - rect.left()) * (t1 - t0) / rect.width()
+            idx = min(len(bins)-1, bisect_left(bins, target, key=lambda b: b["t"]))
+            if idx and target - bins[idx-1]["t"] < bins[idx]["t"] - target:
+                idx -= 1
         if idx != self._hover:
             self._hover = idx
             self.update()
+
+    def keyPressEvent(self, e):
+        if self.has_data() and e.key() in (Qt.Key_Left, Qt.Key_Right, Qt.Key_Home, Qt.Key_End):
+            last = len(self._binned(self._plot())) - 1
+            if e.key() == Qt.Key_Home:
+                self._hover = 0
+            elif e.key() == Qt.Key_End:
+                self._hover = last
+            elif self._hover is None:
+                self._hover = last if e.key() == Qt.Key_Left else 0
+            else:
+                self._hover = max(0, min(last, self._hover + (1 if e.key() == Qt.Key_Right else -1)))
+            self.update()
+            e.accept()
+            return
+        super().keyPressEvent(e)
 
     def mouseMoveEvent(self, e) -> None:
         self.set_hover_at(e.position().x())
@@ -353,6 +379,8 @@ class LegendItem(QWidget):
         self._label, self._color = label, color
         self._on = True
         self._available = True
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setAccessibleName("切换" + label + "曲线")
         self.setCursor(Qt.PointingHandCursor)
         f = ui_font(12)
         self._font = f
@@ -366,6 +394,14 @@ class LegendItem(QWidget):
 
     def is_on(self) -> bool:
         return self._on
+
+    def keyPressEvent(self, e):
+        if self._available and e.key() in (Qt.Key_Space, Qt.Key_Return, Qt.Key_Enter):
+            self._on = not self._on
+            self.toggled.emit(self._on)
+            self.update()
+            return
+        super().keyPressEvent(e)
 
     def mouseReleaseEvent(self, e) -> None:
         if e.button() == Qt.LeftButton and self._available:

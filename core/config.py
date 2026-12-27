@@ -61,10 +61,10 @@ class Settings:
     disk_windows_temp: bool = True
     disk_thumbnails: bool = True
     disk_browser_cache: bool = True
-    disk_windows_update: bool = True
+    disk_windows_update: bool = False
     disk_recycle_bin: bool = False
-    disk_crash_dumps: bool = True
-    disk_delivery_optimization: bool = True
+    disk_crash_dumps: bool = False
+    disk_delivery_optimization: bool = False
     # 界面
     accent: str = "#2563EB"
     theme_mode: str = "auto"          # auto / light / dark

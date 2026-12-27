@@ -27,8 +27,10 @@ class StatsPoller(QThread):
         self._running = True
         self._last: dict = {}
         self._background = False
+        self.pause_hidden_pages = True
         self._paused = False
         self._wake = Event()
+        self._refresh = Event()
 
     def set_background(self, on: bool) -> None:
         if self._background != bool(on):
@@ -47,6 +49,11 @@ class StatsPoller(QThread):
             self._interval = interval
             self._wake.set()
 
+    def refresh(self) -> None:
+        if self._running and not self._paused:
+            self._refresh.set()
+            self._wake.set()
+
     def stop(self) -> None:
         self._running = False
         self.requestInterruption()
@@ -54,8 +61,17 @@ class StatsPoller(QThread):
 
     def _collect(self, tick: int, bg: bool) -> dict:
         data = self._last.copy()
-        if (not bg and tick % 2 == 0) or "gpu" not in data:
-            data["gpu"] = gpu_stats.collect_gpu()
+        lightweight = bg and self.pause_hidden_pages
+        data["lightweight"] = lightweight
+        if lightweight:
+            # 托盘不显示 GPU，历史也不能误用最后一次前台读数。
+            data["gpu"] = None
+        elif tick % 2 == 0 or "gpu" not in data:
+            try:
+                data["gpu"] = gpu_stats.collect_gpu()
+            except Exception:
+                data["gpu"] = None
+                _log.debug("读取显卡失败", exc_info=True)
         if tick % (6 if bg else 3) == 0 or "disks" not in data:
             try:
                 data["disks"] = sys_stats.collect_disks()
@@ -63,14 +79,14 @@ class StatsPoller(QThread):
                 # 设备枚举失败不应中断其余监控项。
                 data.setdefault("disks", [])
                 _log.debug("读取磁盘失败", exc_info=True)
-        if (not bg and tick % 10 == 0) or "sys" not in data:
+        if not lightweight and (tick % 10 == 0 or "sys" not in data):
             try:
                 data["sys"] = sys_stats.collect_system_info()
             except Exception:
                 data.setdefault("sys", None)
                 _log.debug("读取系统信息失败", exc_info=True)
         # 差分计数器放在慢查询之后，网络页可直接复用刚取得的快照。
-        data["cpu"] = sys_stats.collect_cpu()
+        data["cpu"] = sys_stats.collect_cpu(detailed=not lightweight)
         data["mem"] = sys_stats.collect_memory()
         data["io"] = sys_stats.collect_io()
         return data
@@ -99,7 +115,8 @@ class StatsPoller(QThread):
             interval = self._interval
             if bg:
                 interval = max(interval * 3, 5000)
-            if prime or (was_background and not bg):
+            if prime or (was_background and not bg) or self._refresh.is_set():
+                self._refresh.clear()
                 tick = 0
             was_background = bg
             started = time.monotonic()

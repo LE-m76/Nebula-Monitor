@@ -27,9 +27,9 @@ from PySide6.QtWidgets import (
 )
 from qfluentwidgets import (
     Action, BodyLabel, BreadcrumbBar, CaptionLabel, CardWidget, FluentIcon as FIF,
-    IndeterminateProgressBar, IndeterminateProgressRing, ProgressBar, PushButton,
+    IndeterminateProgressRing, ProgressBar, PushButton,
     PrimaryPushButton, RoundMenu, StrongBodyLabel, SubtitleLabel, ToolTipFilter,
-    SearchLineEdit, TransparentToolButton, isDarkTheme, qconfig,
+    SearchLineEdit, SegmentedWidget, TransparentToolButton, isDarkTheme, qconfig,
 )
 
 from core.space_scan import ScanState, graft, scan
@@ -249,10 +249,23 @@ class _Glyph(QWidget):
 
 
 # ---------------------------------------------------------------- 起始视图卡片
-class DriveCard(CardWidget):
+class _LocationCard(CardWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFocusPolicy(Qt.StrongFocus)
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key_Enter, Qt.Key_Return, Qt.Key_Space):
+            self.clicked.emit()
+        else:
+            super().keyPressEvent(event)
+
+
+class DriveCard(_LocationCard):
     def __init__(self, info: dict, parent=None):
         super().__init__(parent)
         self.info = info
+        self.setAccessibleName(f"扫描 {info['label']} {info['letter']}")
         self.setCursor(Qt.PointingHandCursor)
         self.setFixedHeight(100)
         lay = QHBoxLayout(self)
@@ -280,10 +293,11 @@ class DriveCard(CardWidget):
         self.installEventFilter(ToolTipFilter(self, 400))
 
 
-class PlaceCard(CardWidget):
+class PlaceCard(_LocationCard):
     def __init__(self, kind: str, title: str, subtitle: str, path: str | None, parent=None):
         super().__init__(parent)
         self.path = path
+        self.setAccessibleName(title)
         self.setCursor(Qt.PointingHandCursor)
         self.setFixedHeight(64)
         lay = QHBoxLayout(self)
@@ -534,7 +548,10 @@ class SizeList(QWidget):
         elif e.key() in (Qt.Key_Return, Qt.Key_Enter) and 0 <= self._hover < n:
             if self._rows[self._hover].get("clickable", True):
                 self.activated.emit(self._rows[self._hover])
-        elif e.key() == Qt.Key_Menu and 0 <= self._hover < n:
+        elif e.matches(QKeySequence.Copy) and 0 <= self._hover < n:
+            if path := self._rows[self._hover].get("path"):
+                copy_path(self, path)
+        elif e.key() == Qt.Key_Menu and 0 <= self._hover < n and self._rows[self._hover].get("path"):
             pos = self.mapToGlobal(QPoint(60, self.HEAD + self._hover * self.ROW + self.ROW // 2))
             self.context.emit(self._rows[self._hover], pos)
         else:
@@ -573,7 +590,6 @@ class StoragePage(FeaturePage):
         self._poll.timeout.connect(self._update_progress)
 
         self._build_start()
-        self._build_scan()
         self._build_result()
         self._show_view("start")
         self._load_drives()
@@ -614,50 +630,6 @@ class StoragePage(FeaturePage):
         c.body.addWidget(self.place_grid)
         v.addWidget(c)
         self.vbox.addWidget(self.start_view)
-
-    def _build_scan(self) -> None:
-        self.scan_view = Card(padding=20, spacing=14)
-        head = QHBoxLayout()
-        head.setSpacing(14)
-        self.scan_ring = IndeterminateProgressRing(start=False)
-        self.scan_ring.setFixedSize(30, 30)
-        self.scan_ring.setStrokeWidth(3)
-        head.addWidget(self.scan_ring, 0, Qt.AlignVCenter)
-        col = QVBoxLayout()
-        col.setSpacing(0)
-        self.scan_title = SubtitleLabel("正在扫描")
-        col.addWidget(self.scan_title)
-        self.scan_path = ElidedCaptionLabel("", mode=Qt.ElideMiddle)
-        self.scan_path.setTextColor(QColor("#5B6779"), QColor("#AAB4C3"))
-        col.addWidget(self.scan_path)
-        head.addLayout(col, 1)
-        self.scan_pct = ValueLabel("", "", 20, "PRIMARY", Qt.AlignRight)
-        self.scan_pct.setToolTip("按分区已用空间估算的进度")
-        self.scan_pct.setFixedWidth(90)
-        head.addWidget(self.scan_pct, 0, Qt.AlignVCenter)
-        head.addSpacing(8)
-        self.stop_btn = PushButton(FIF.CLOSE, "停止扫描")
-        self.stop_btn.clicked.connect(self.stop_scan)
-        head.addWidget(self.stop_btn, 0, Qt.AlignVCenter)
-        self.scan_view.body.addLayout(head)
-
-        self.scan_bar = ProgressBar()
-        self.scan_bar.setRange(0, 1000)
-        self.scan_busy = IndeterminateProgressBar(start=False)
-        self.scan_view.body.addWidget(self.scan_bar)
-        self.scan_view.body.addWidget(self.scan_busy)
-
-        tiles = QHBoxLayout()
-        tiles.setSpacing(24)
-        self.t_files, self.t_bytes = StatTile("已扫描文件"), StatTile("已统计大小")
-        self.t_dirs, self.t_time = StatTile("文件夹"), StatTile("用时")
-        for t in (self.t_files, self.t_bytes, self.t_dirs, self.t_time):
-            tiles.addWidget(t, 1)
-        self.scan_view.body.addLayout(tiles)
-        self.scan_current = ElidedCaptionLabel("", mode=Qt.ElideMiddle)
-        self.scan_current.setTextColor(QColor("#8F9BAD"), QColor("#7D8797"))
-        self.scan_view.body.addWidget(self.scan_current)
-        self.vbox.addWidget(self.scan_view)
 
     def _build_result(self) -> None:
         self.result_view = QWidget()
@@ -766,7 +738,14 @@ class StoragePage(FeaturePage):
         self.search.setAccessibleName("筛选扫描结果")
         self.search.textChanged.connect(self._filter_results)
         filters = QHBoxLayout()
-        self.search.setMinimumWidth(320)
+        self.scope = SegmentedWidget()
+        self.scope.addItem("both", "全部")
+        self.scope.addItem("dirs", "文件夹")
+        self.scope.addItem("files", "大文件")
+        self.scope.setCurrentItem("both")
+        self.scope.currentItemChanged.connect(self._sync_scope)
+        filters.addWidget(self.scope)
+        self.search.setMinimumWidth(200)
         filters.addWidget(self.search, 3)
         filters.addWidget(self.sum_meta, 2)
         v.addLayout(filters)
@@ -782,6 +761,9 @@ class StoragePage(FeaturePage):
         self.file_list = SizeList("file")
         self.file_list.activated.connect(lambda r: open_location(r["path"]))
         self.file_list.context.connect(self._show_menu)
+        self.local_top = PushButton(FIF.SEARCH, "单独统计此目录")
+        self.local_top.clicked.connect(self.rescan_current)
+        self.file_card.head_right.addWidget(self.local_top)
         self.file_card.body.addWidget(self.file_list)
         v.addWidget(self.file_card)
         self.vbox.addWidget(self.result_view)
@@ -790,11 +772,11 @@ class StoragePage(FeaturePage):
     def _show_view(self, name: str) -> None:
         self._view_name = name
         self.start_view.setVisible(name == "start")
-        self.scan_view.setVisible(name == "scan")
         self.result_view.setVisible(name == "result")
-        self.choose_btn.setVisible(name != "scan")
         self.choose_btn.setEnabled(self._scan_job is None)
         self.rescan_btn.setEnabled(self._scan_job is None)
+        self.local_top.setEnabled(self._scan_job is None)
+        self.scope.setVisible(self._result is not None)
         self.search.setVisible(self._result is not None)
         self.sum_meta.setVisible(self._result is not None)
         # 扫描条只在结果视图里存在，离开结果视图就收起
@@ -804,8 +786,7 @@ class StoragePage(FeaturePage):
             first_scan = name == "result" and self._scan_job is not None and self._result is None
             self.scan_placeholder.setVisible(first_scan)
             # 导航条始终保留：扫描中也能用「上一级 / 后退」退回磁盘与文件夹选择
-            self.folder_card.setVisible(not first_scan)
-            self.file_card.setVisible(not first_scan)
+            self._sync_scope()
         if name == "start":
             if self._drives_loaded_at and time.monotonic() - self._drives_loaded_at > 20:
                 self._load_drives()
@@ -882,7 +863,7 @@ class StoragePage(FeaturePage):
         if root:
             self.start_scan(root)
 
-    def start_scan(self, path: str, graft_node=None) -> None:
+    def start_scan(self, path: str, graft_node=None, *, enter=False) -> None:
         if self._scan_job is not None:
             self._show_view("result")
             notify(self, "info", "已有扫描正在进行", "可先停止本次扫描，再选择其他位置。")
@@ -899,15 +880,8 @@ class StoragePage(FeaturePage):
                     expect = d["used"]
         state = ScanState()
         self._state = state
-        self._scan_job = dict(path=path, node=graft_node, expect=expect)
-        self.scan_title.setText("正在扫描" if graft_node is None else "正在展开文件夹")
-        self.scan_path.setText(path)
-        self.scan_current.setText("准备中…")
-        self.scan_bar.setVisible(bool(expect))
-        self.scan_bar.setValue(0)
-        self.scan_busy.setVisible(not expect)
-        self.stop_btn.setEnabled(True)
-        self.stop_btn.setText("停止扫描")
+        self._scan_job = dict(path=path, node=graft_node, expect=expect,
+                              enter=enter, origin=self._current)
         self.inline_stop.setEnabled(True)
         self.inline_stop.setText("停止")
         if self._result is not None:
@@ -935,48 +909,33 @@ class StoragePage(FeaturePage):
     def _set_animating(self, on: bool) -> None:
         on = on and self._scan_job is not None and self.isVisible()
         if on:
-            if self.scan_view.isVisible():
-                self.scan_ring.start()
-            if self.scan_busy.isVisible():
-                self.scan_busy.start()
             if self.scan_inline.isVisible():
                 self.inline_ring.start()
             self._poll.start()
         else:
-            self.scan_ring.stop()
-            self.scan_busy.stop()
             self.inline_ring.stop()
             self._poll.stop()
 
     def stop_scan(self) -> None:
         if self._state is not None:
             self._state.cancel.set()
-            for btn in (self.stop_btn, self.inline_stop):
-                btn.setEnabled(False)
-                btn.setText("正在停止…")
+            self.inline_stop.setEnabled(False)
+            self.inline_stop.setText("正在停止…")
 
     def _update_progress(self) -> None:
         s, job = self._state, self._scan_job
         if s is None or job is None:
             return
-        self.t_files.set(f"{s.files:,}")
-        v, u = split_bytes(s.bytes)
-        self.t_bytes.set(v, u)
-        self.t_dirs.set(f"{s.dirs:,}")
-        self.t_time.set(fmt_elapsed(s.elapsed))
-        if s.current:
-            self.scan_current.setText(s.current)
+        self.inline_path.setText(s.current or job["path"])
+        self.inline_stats.setText(f"{s.files:,} 文件 · {fmt_size(s.bytes)} · {fmt_elapsed(s.elapsed)}")
         if job["expect"]:
-            permille = min(990, int(s.bytes * 1000 / max(1, job["expect"])))
-            self.scan_bar.setValue(permille)
-            self.scan_pct.set_value(f"{permille / 10:.0f}", "%")
-        else:
-            self.scan_pct.set_value("", "")
-        if self.scan_inline.isVisible():
-            v2, u2 = split_bytes(s.bytes)
-            self.inline_stats.setText(f"{s.files:,} 文件 · {v2}{u2}")
-            if job["expect"]:
-                self.inline_bar.setValue(min(990, int(s.bytes * 1000 / max(1, job["expect"]))))
+            self.inline_bar.setValue(min(990, int(s.bytes * 1000 / job["expect"])))
+        if self._result is None:
+            self.sum_size.set_value(*split_bytes(s.bytes))
+            self.sum_files.set(f"{s.files:,}")
+            self.sum_dirs.set(f"{s.dirs:,}")
+            rate = int(s.files / max(0.1, s.elapsed))
+            self.ph_label.setText(f"每秒约 {rate:,} 个文件 · 跳过 {s.links:,} 个链接 · {s.skipped:,} 项无法读取")
 
     def _scan_done(self, result) -> None:
         job, self._scan_job = self._scan_job, None
@@ -987,14 +946,35 @@ class StoragePage(FeaturePage):
                 notify(self, "info", "已停止展开", "保留原有结果")
                 self._show_view(self._view_name)
                 return
-            graft(node, result)
+            def resolve(old):
+                if old is None:
+                    return None
+                chain = old.ancestors()
+                if node not in chain:
+                    return old
+                current = node
+                for part in chain[chain.index(node)+1:]:
+                    current = next((c for c in current.children if c.name == part.name), None)
+                    if current is None:
+                        return node
+                return current
+
+            graft(node, result, self._result)
+            self._history = [resolve(n) for n in self._history]
+            self._current = resolve(self._current)
             self._show_view(self._view_name)
             # 不强行把用户拽回被展开的文件夹：停在原处只刷新列表
-            if self._current is None:
+            if self._current is None or (job["enter"] and self._current is job["origin"]):
                 self.navigate(node)
             else:
                 self.navigate(self._current, push=False)
             return
+        if result.cancelled and self._result is not None:
+            self._show_view(self._view_name)
+            notify(self, "info", "已停止扫描", "保留上次结果")
+            return
+        if self._result is not None:
+            self._result.release()
         self._result = result
         self._result_time = datetime.now().strftime("%H:%M")
         self._history.clear()
@@ -1070,7 +1050,7 @@ class StoragePage(FeaturePage):
             if self._scan_job is not None:
                 notify(self, "info", "正在扫描", "等当前扫描结束后再进入该文件夹", 2500)
                 return
-            self.start_scan(node.path, graft_node=node)
+            self.start_scan(node.path, graft_node=node, enter=True)
 
     # ------------------------------------------------------------ 渲染
     def _render(self) -> None:
@@ -1102,10 +1082,19 @@ class StoragePage(FeaturePage):
         self.partial_pill.setVisible(result.cancelled)
         meta = [f"扫描于 {self._result_time}",
                 f"用时 {fmt_elapsed(result.elapsed)}"]
+        if result.links:
+            meta.append(f"跳过 {result.links:,} 个链接")
         if result.skipped:
             meta.append(f"{result.skipped:,} 项无法读取")
         self.sum_meta.setText(" · ".join(meta))
         self._filter_results()
+
+    def _sync_scope(self, *_):
+        scope = self.scope.currentRouteKey()
+        self.folder_card.setVisible(self._result is not None and scope != "files")
+        self.file_card.setVisible(self._result is not None and scope != "dirs")
+        self.search.setPlaceholderText({"dirs": "筛选子文件夹", "files": "筛选大文件路径"}.get(
+            scope, "筛选文件夹和大文件") + "  Ctrl+F")
 
     def _focus_search(self):
         if self.search.isVisible():
@@ -1157,6 +1146,7 @@ class StoragePage(FeaturePage):
         self.folder_card.set_hint(f"{len(children):,} 个子文件夹 · 按大小排序 · 点击进入 · 右键更多操作"
                                   if children else "")
 
+        self.local_top.setVisible(node.top is None and bool(node.files))
         files = node.find_top()
         if query:
             files = [entry for entry in files if query in entry[1].casefold()]
@@ -1164,7 +1154,10 @@ class StoragePage(FeaturePage):
         here = node.path
         for size, path, mtime in files[:FILE_LIMIT]:
             icon, color = file_icon(path)
-            stamp = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M") if mtime else ""
+            try:
+                stamp = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M") if mtime else ""
+            except (OSError, OverflowError, ValueError):
+                stamp = "时间未知"
             try:
                 rel = os.path.relpath(os.path.dirname(path), here)
             except ValueError:
@@ -1174,7 +1167,8 @@ class StoragePage(FeaturePage):
                               sub=where, size=size, meta=stamp, path=path,
                               kind="file", tip=f"{path}\n{fmt_size(size)} · 修改于 {stamp}"))
         self.file_list.set_rows(frows, "大文件列表中没有匹配项" if query else "大文件列表中没有此位置的文件")
-        self.file_card.set_hint(f"前 {len(frows)} 个 · 点击在资源管理器中定位 · 右键复制路径" if frows else "")
+        scope = "当前目录" if node.top is not None else "从上级大文件列表中筛选"
+        self.file_card.set_hint(f"{scope} · 显示 {len(frows)} 个 · 点击定位，右键复制路径")
 
     # ------------------------------------------------------------ 右键菜单
     def _show_menu(self, row: dict, pos: QPoint) -> None:
@@ -1206,6 +1200,8 @@ class StoragePage(FeaturePage):
         if self._state is not None:
             self._state.cancel.set()
         self._poll.stop()
+        if self._result and not self._scan_job:
+            self._result.release()
 
 
 def open_location_select(path: str) -> None:

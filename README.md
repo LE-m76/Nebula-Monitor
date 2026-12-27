@@ -1,13 +1,13 @@
 # Nebula Monitor · 星云监控
 
-星云监控 · Windows 10/11 系统监控与桌面工具，支持 CPU/GPU、进程网速、蓝牙电量和电池健康监测，提供磁盘清理、中英离线翻译、截图 OCR 与剪贴板管理。
+星云监控 · Windows 10/11 系统监控与桌面工具。实时查看 CPU、GPU、内存、进程网速和蓝牙电量，分析磁盘空间并按预览清理缓存。内置性能浮窗、截图 OCR、中英离线翻译、剪贴板管理和批量图片处理。
 
 ![Python](https://img.shields.io/badge/Python-3.12%20CI-3776AB?logo=python&logoColor=white)
 ![PySide6](https://img.shields.io/badge/PySide6-6.x-41CD52?logo=qt&logoColor=white)
 ![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0078D6?logo=windows&logoColor=white)
 ![License](https://img.shields.io/badge/License-GPLv3-blue)
 
-**[下载 v2.6.1 便携版（Windows x64 ZIP）](https://github.com/LE-m76/Nebula-Monitor/releases/download/v2.6.1/Nebula-Monitor-2.6.1-windows-x64.zip)** · [直接下载启动程序 EXE](https://github.com/LE-m76/Nebula-Monitor/releases/download/v2.6.1/Nebula.Monitor.exe) · [最新发布](https://github.com/LE-m76/Nebula-Monitor/releases/latest) · [界面预览](#界面预览) · [从源码运行](#从源码运行)
+**[下载 v2.7.0 便携版（Windows x64 ZIP）](https://github.com/LE-m76/Nebula-Monitor/releases/download/v2.7.0/Nebula-Monitor-2.7.0-windows-x64.zip)** · [直接下载启动程序 EXE](https://github.com/LE-m76/Nebula-Monitor/releases/download/v2.7.0/Nebula.Monitor.exe) · [最新发布](https://github.com/LE-m76/Nebula-Monitor/releases/latest) · [界面预览](#界面预览) · [从源码运行](#从源码运行)
 
 | 系统概览（浅色） | 系统概览（深色） |
 | --- | --- |
@@ -15,19 +15,37 @@
 
 ## 下载与升级
 
-- **首次使用**　解压便携包，双击 `Nebula-Monitor-2.6.1.exe`。也可以从发布页直接下载 `Nebula.Monitor.exe`。两种方式任选其一，无需安装 Python。
+- **首次使用**　解压便携包，双击 `Nebula-Monitor-2.7.0.exe`。也可以从发布页直接下载 `Nebula.Monitor.exe`。两种方式任选其一，无需安装 Python。
 - **升级旧版**　在「设置 → 检查更新」查看版本说明，选择「下载并安装」。若手动升级，请先右键托盘图标选择「退出」，再运行新版。程序只允许一个实例运行。
-- **校验便携包**　在下载目录运行下面的 PowerShell 命令，将结果与 [SHA256SUMS-2.6.1.txt](https://github.com/LE-m76/Nebula-Monitor/releases/download/v2.6.1/SHA256SUMS-2.6.1.txt) 中的 ZIP 校验值对照。
+- **校验便携包**　在下载目录运行下面的 PowerShell 命令，将结果与 [SHA256SUMS-2.7.0.txt](https://github.com/LE-m76/Nebula-Monitor/releases/download/v2.7.0/SHA256SUMS-2.7.0.txt) 中的 ZIP 校验值对照。
 
 ```powershell
-Get-FileHash .\Nebula-Monitor-2.6.1-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\Nebula-Monitor-2.7.0-windows-x64.zip -Algorithm SHA256
 ```
 
-## v2.6.1 更新
+## v2.7.0 更新
 
-修复语言包下载时的 HTTP 403 错误。下载显示百分比，连接中断后最多自动重试两次，并在服务器支持时续传。
+本次更新覆盖 13 个页面与 14 个工具面板。蓝牙设备更容易查找，空间分析可在当前目录重新统计，磁盘清理支持先查看候选文件再决定是否删除。[查看发布说明和下载附件](https://github.com/LE-m76/Nebula-Monitor/releases/tag/v2.7.0)
 
-按 `Ctrl+K` 搜索页面或工具，使用方向键选择，按 Enter 打开。实用工具可以收藏，设置支持 `Ctrl+F` 搜索。在「设置 → 外观」开启紧凑布局，可以缩小页面边距。
+| 设备页 · 浅色 | 设备页 · 深色 |
+| --- | --- |
+| ![按型号查找蓝牙设备](docs/screenshots/devices.png) | ![蓝牙连接状态与电量](docs/screenshots/devices-dark.png) |
+
+- **页面导航**　按 `Ctrl+K` 在全部、页面、工具、收藏之间筛选。按 `Ctrl+,` 打开设置，按 `F5` 刷新当前监控数据。在长页面中向下滚动后可一键回到顶部。双击浮窗中的网络、CPU、内存、GPU 或磁盘读数可进入相应页面。
+- **监控**　概览与电池支持重置本次趋势。进程支持 `pid:123` 精确搜索，网络连接可多关键词筛选，硬件页可按 `Ctrl+F` 查找。历史曲线支持左右键和 `Home` / `End` 查看读数，选中表格行后按 `Ctrl+C` 复制。
+- **蓝牙**　并行查询经典蓝牙和低功耗蓝牙端点，按容器、设备标识或地址合并。可按名称、型号和类别搜索，筛选低电量和电量未知的设备。点击「设备 → 下载图库」可从厂商下载 22 款 VGN 和 12 款 Logitech 设备的参考图，约 1.2 MB。未下载或型号不匹配时使用分类图标。见[型号、图片来源及替换方法](docs/DEVICE_PHOTOS.md)。
+- **工具**　详情页右上角可收藏或直接切换工具。正在运行的任务会在工具目录显示状态。文字提取结果可送至翻译页校对，文件校验和目录清单支持停止，图片批量导入分批显示。
+- **空间分析**　扫描只读，可查看当前路径、扫描速率和跳过项。结果可切换全部、文件夹或大文件。进入子目录后，点击「单独统计此目录」可重算该目录的大文件排名。首次扫描中断时显示部分结果，刷新中断时保留原结果。
+- **磁盘清理**　扫描后按大小排列，可查看位置和最大的 8 个候选文件。建议先点「只选安全项」。临时目录保留最近 7 天的文件，网页和显卡缓存保留最近 1 天，诊断和更新文件保留最近 14 天。旧配置中的已保存选项仍有效，请确认勾选内容。
+- **性能**　精简隐藏到托盘后的采样，缓存历史曲线，复用进程、网络和启动项列表。图片转换分批导入并限制缩略图数量，闲置工具可释放内存。
+
+### 清理前请确认
+
+空间分析使用文件逻辑大小，跳过链接和重解析点。清理引擎会在内存中分块压缩保存候选文件清单，执行时再次核对文件路径、大小、创建与修改时间。跳过占用、硬链接及已变化的文件。已执行的删除不能通过停止操作撤销，文件大小合计与磁盘实际可用空间增量可能不同。清空回收站需再次确认，影响全部驱动器。旧版 Windows 备份仅显示统计，移除请使用 Windows 存储设置。
+
+## 翻译与语言包
+
+下载语言包时会显示百分比，连接中断后最多自动重试两次，并在服务器支持时续传。
 
 ### 选择翻译引擎
 
@@ -43,7 +61,13 @@ Get-FileHash .\Nebula-Monitor-2.6.1-windows-x64.zip -Algorithm SHA256
 
 离线引擎适配了 [Argos Translate](https://github.com/argosopentech/argos-translate) 的分词和译文解码方式，使用 [CTranslate2](https://github.com/OpenNMT/CTranslate2) 和 [SentencePiece](https://github.com/google/sentencepiece)。[官方语言包索引](https://github.com/argosopentech/argospm-index) 中的中英模型源于 Jörg Tiedemann 和 Santhosh Thottingal 的 OPUS-MT，原模型采用 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)，各包内附作者说明。[LibreTranslate](https://github.com/LibreTranslate/LibreTranslate) 通过独立服务接入。
 
-### 其他改进
+<details>
+<summary>查看 v2.5.0 至 v2.6.1 的更新记录</summary>
+
+### v2.6.1
+
+- 修复离线语言包下载时的 HTTP 403 错误。支持断点续传、自动重试和导入本地语言包。
+- 新增全局搜索、工具收藏与紧凑布局。在设置页按 `Ctrl+F` 搜索选项。
 
 - 在系统概览、电池管理、硬件信息页复制数据。网络连接可按 PID 定位进程，进程表和网络表支持 `Ctrl+C`。
 - 历史记录支持导出清理记录。空间分析可以筛选子目录和大文件，启动项可筛选文件缺失的条目。
@@ -81,9 +105,11 @@ Get-FileHash .\Nebula-Monitor-2.6.1-windows-x64.zip -Algorithm SHA256
 
 本版还修复了首次切换页面时提示框闪现、进程排序异常，以及图片格式、旋转角度和文件哈希算法切换不生效的问题。进程表只绘制可见行，网络连接和工具按需加载。手动暂停监控后，系统采样和历史写入一并暂停。
 
+</details>
+
 ## 界面预览
 
-工具目录和翻译页预览来自 v2.6.0，其他预览来自 v2.5.0，均使用示例数据。点击图片可查看大图。
+设备页和工具目录来自 v2.7.0，翻译页来自 v2.6.0，其余预览来自 v2.5.0。截图使用示例数据。点击图片可查看大图。
 
 | 实用工具 | 图片识别与翻译 |
 | --- | --- |
@@ -150,10 +176,11 @@ Get-FileHash .\Nebula-Monitor-2.6.1-windows-x64.zip -Algorithm SHA256
 - 每次翻译最多输入 5,000 字符。图片留在本机，确认截图选区后会立即使用当前引擎翻译。发送敏感文字前请检查引擎和服务地址。[MyMemory](https://mymemory.translated.net/doc/spec.php) 的匿名请求受[服务额度](https://mymemory.translated.net/doc/usagelimits.php)限制。
 - 剪贴板自动记录默认关闭，仅记录开启后复制的内容。历史和收藏合计最多 50 条、48 MB，退出程序时清空。复制敏感内容前请暂停记录。清理历史不会改变 Windows 系统剪贴板。
 - 进程统计包含 TCP 和 UDP 的本机回环流量。榜单仅列正在运行的进程，本次会话总量包含已退出进程的流量。Windows 拒绝读取网络事件时会提示原因，并尝试显示已建立的 TCP 连接数。
+- 蓝牙型号匹配在本机完成。只有点击「下载图库」并确认后，程序才会向厂商请求固定清单中缺少的图片。不会上传设备名称或蓝牙地址。
 - 部分电池和硬件指标取决于驱动上报。电池健康度为充满容量与设计容量之比，续航和充满时间会随功耗变化。无电池的设备会显示说明。
 - 截图每次可在一块显示器上框选一个区域。打开图片支持 PNG、JPEG、BMP、WebP、GIF 和 TIFF，单张上限 32 MB、4,000 万像素。
 - 设置、性能记录和清理记录保存在本机。手动测速会传输测试数据，DNS 优选会查询公共解析服务，检查更新会连接 GitHub。
-- 清理前请核对勾选项目，尤其是回收站和旧版 Windows 备份。更改 Windows 自动更新策略需管理员权限，可在「系统优化」恢复之前的策略。此操作独立于一键优化。
+- 清理前请核对勾选项目，尤其是回收站和系统诊断文件。更改 Windows 自动更新策略需管理员权限，可在「系统优化」恢复之前的策略。此操作独立于一键优化。
 
 <details>
 <summary>查看 v2.3.3 及更早版本的更新记录</summary>
@@ -240,7 +267,7 @@ python -m venv .venv
 | 桌面界面 | Python、PySide6（Qt 6）、PySide6-Fluent-Widgets。仪表盘和趋势图由 Qt QPainter 绘制。 |
 | 数据采集 | psutil 读取 CPU、内存、磁盘、进程和网络。nvidia-ml-py 通过 NVML 读取 NVIDIA GPU 数据。 |
 | Windows 集成 | ctypes 调用 Win32 API，winreg 管理启动项和本机更新策略。蓝牙使用 PowerShell 查询 WinRT 和 PnP，音频切换使用 Pycaw 与 comtypes 访问 Windows Core Audio。 |
-| 网络与空间分析 | socket 测量 DNS 查询往返时间，HTTPS 请求用于网络测速，os.scandir 用于可中止的目录扫描。 |
+| 网络与空间分析 | socket 测量 DNS 查询往返时间，HTTPS 请求用于网络测速，os.scandir 用于可中止的目录扫描，zlib 压缩清理清单，Win32 文件句柄用于删除前复核。 |
 | 进程网速 | 按需开启独立的 Windows ETW 实时会话，按进程 ID 汇总收发字节，不保存数据包内容。 |
 | 硬件与电池 | Windows CIM、WinRT BatteryReport 和系统电源 API 提供配置与电池状态。 |
 | 截图与剪贴板 | Qt QScreen 读取单屏图像，QClipboard 管理会话记录，RegisterHotKey 按用户设置注册快捷键。 |
@@ -258,7 +285,7 @@ python -m venv .venv
 - 页面按需创建，只打开概览时不必付出全部构造成本
 - 每分钟检查一次，回收闲置超过 90 秒的页面。主窗口和浮窗都隐藏 45 秒后，提前回收可释放的页面。保留概览、后台任务、计时提醒、保持唤醒和未清空的翻译草稿
 - 概览离开前台后只更新曲线数据，返回时刷新最新读数。缓存分区和网卡信息，概览与网络页复用同一轮流量计数
-- 主窗口和浮窗都不可见时，采集间隔拉长到至少 5 秒，跳过 GPU 与系统信息，只保留托盘提示、告警、自动清理和历史记录所需数据
+- 主窗口和浮窗都不可见时，采集间隔拉长到至少 5 秒。默认跳过每核 CPU、频率、GPU 与系统信息，保留托盘提示、告警、自动清理和历史记录所需数据。关闭「窗口隐藏时暂停页面刷新」可继续收集详细数据。
 - 内存数据一次 `GlobalMemoryStatusEx` 取齐（约 0.04 毫秒），避免 `psutil.swap_memory()` 首次调用卡顿 0.3 秒
 - 各页面的定时刷新只在页面可见时运行
 - 静态信息（CPU 型号、核心数、NVML 句柄）只读一次并缓存，CPU 频率每 5 秒刷新一次
@@ -285,7 +312,10 @@ nebula-monitor/
 │   ├── windows_tools.py    # 蓝牙、启动项、文件占用与音频
 │   ├── records.py          # SQLite 历史与 CSV 导出
 │   ├── memory_cleaner.py   # 工作集 + 原生内存列表清理
-│   ├── disk_cleaner.py     # 白名单扫描与清理
+│   ├── disk_cleaner.py     # 白名单扫描和压缩快照
+│   ├── safe_delete.py      # Windows 文件句柄核对与删除
+│   ├── device_catalog.py   # 可选设备图库的下载地址与 SHA-256 校验值
+│   ├── device_photos.py    # 蓝牙型号匹配和本地图片路径
 │   ├── optimizer.py        # DNS / 电源计划 / 自启 / 一键优化
 │   ├── image_convert.py    # 图片批量转换
 │   ├── ocr.py              # Windows 本机文字识别
@@ -333,4 +363,4 @@ nebula-monitor/
 
 ## License
 
-[GPLv3](LICENSE)。界面框架 PySide6-Fluent-Widgets 采用 GPLv3 协议，因此本项目自 2.1 起由 MIT 改为 GPLv3。
+[GPLv3](LICENSE)。厂商图片由用户按需下载，来源与使用说明见[设备图库说明](docs/DEVICE_PHOTOS.md)。界面框架 PySide6-Fluent-Widgets 采用 GPLv3 协议，因此本项目自 2.1 起由 MIT 改为 GPLv3。

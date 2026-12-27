@@ -7,11 +7,11 @@ from functools import partial
 from threading import Event
 
 from PySide6.QtCore import QEvent, QRectF, QSize, Qt, QTimer
-from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPen
+from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPen, QKeySequence, QShortcut
 from PySide6.QtWidgets import QApplication, QHBoxLayout, QSizePolicy, QVBoxLayout, QWidget
 from qfluentwidgets import (
     CaptionLabel, FlowLayout, FluentIcon as FIF, PushButton, SimpleCardWidget,
-    StrongBodyLabel, TransparentToolButton, isDarkTheme, qconfig,
+    SearchLineEdit, StrongBodyLabel, TransparentToolButton, isDarkTheme, qconfig,
 )
 
 from core.hardware import HardwareInfo, read_hardware
@@ -332,6 +332,17 @@ class HardwarePage(FeaturePage):
         super().__init__("hardware", "硬件信息", "查看本机主要部件及驱动信息", parent)
         self.cancel = Event()
         self.info = None
+        self._cards = {}
+        self.search = SearchLineEdit()
+        self.search.setFixedWidth(230)
+        self.search.setPlaceholderText("型号或规格  Ctrl+F")
+        self.search.setAccessibleName("筛选硬件信息")
+        self.search.setToolTip("筛选硬件类别、型号或规格，可用空格组合关键词")
+        self.search.textChanged.connect(self._filter)
+        self.actions.addWidget(self.search)
+        QShortcut(QKeySequence.Find, self, self._focus_search, context=Qt.WidgetWithChildrenShortcut)
+        QShortcut(QKeySequence(Qt.Key_Escape), self.search, self.search.clear,
+                  context=Qt.WidgetWithChildrenShortcut)
         self.refresh_btn = PushButton(FIF.SYNC, "刷新")
         self.refresh_btn.clicked.connect(self.refresh)
         self.actions.addWidget(self.refresh_btn)
@@ -384,6 +395,12 @@ class HardwarePage(FeaturePage):
 
         self.grid = MasonryGrid(min_col_width=370, max_cols=2)
         self.vbox.addWidget(self.grid)
+        self.no_match = CaptionLabel("没有匹配的部件。请更换关键词，或按 Esc 清空搜索。")
+        self.no_match.setAlignment(Qt.AlignCenter)
+        self.no_match.setTextColor(*_MUTED)
+        self.no_match.setMinimumHeight(70)
+        self.no_match.hide()
+        self.vbox.addWidget(self.no_match)
 
         # 加载骨架：头卡 + 六张高度不一的分类卡
         head_sk = SkeletonCard(145, [(20, 18, 52, 52, 13), (88, 22, 64, 10, 5), (88, 42, 260, 18, 7),
@@ -463,29 +480,60 @@ class HardwarePage(FeaturePage):
             return
         self._show_loading(False)
         self.summary_card.show()
-        self.grid.show()
+        self.updated.setText(f"更新于 {datetime.now():%H:%M:%S}")
+        if self.info == info:
+            self._filter()
+            return
         self.info = info
         self.model.setText(info.model or "系统未上报电脑型号")
         self.sub.setText(_header_line(info))
         self.sub.setVisible(bool(self.sub.fullText()))
         self.copy_btn.setEnabled(bool(info.summary()))
-        self.updated.setText(f"更新于 {datetime.now():%H:%M:%S}")
         self.chips.takeAllWidgets()
         chips = spec_chips(info)
         for label, value in chips:
             self.chips.addWidget(SpecChip(label, value))
         self.chips_host.setVisible(bool(chips))
 
-        cards = [CategoryCard(category, devices) for category, devices in info.groups.items()]
-        old = self.grid.widgets()
-        self.grid.set_widgets(cards)
-        for card in old:
+        old = self._cards
+        self._cards = {}
+        for category, devices in info.groups.items():
+            self._cards[category] = CategoryCard(category, devices, self.grid)
+        self._filter()
+        for card in old.values():
             card.hide()
             card.deleteLater()
-        if info.summary():
-            self.status.setText("配置摘要只含型号与规格，不含序列号和账户信息。")
-        else:
+
+    def _focus_search(self):
+        self.search.setFocus()
+        self.search.selectAll()
+        self.ensureWidgetVisible(self.search)
+
+    def _filter(self, *_):
+        if self.info is None:
+            return
+        words = self.search.text().casefold().split()
+        aliases = {"主板": "bios", "处理器": "cpu", "显卡": "gpu", "内存条": "ram",
+                   "硬盘": "disk 存储", "显示器": "monitor 屏幕"}
+        cards = []
+        for category, card in self._cards.items():
+            specs = self.info.groups[category]
+            text = " ".join([category, aliases.get(category, ""),
+                             *[f"{name} {detail}" for name, detail in specs]]).casefold()
+            match = all(word in text for word in words)
+            card.setVisible(match)
+            if match:
+                cards.append(card)
+        if cards != self.grid.widgets():
+            self.grid.set_widgets(cards)
+        self.grid.setVisible(bool(cards))
+        self.no_match.setVisible(bool(words) and not cards)
+        if not self.info.summary():
             self.status.setText("未能读取硬件信息，请检查 Windows 管理服务后重试。")
+        elif words:
+            self.status.setText(f"匹配 {len(cards)} / {len(self._cards)} 类部件 · 复制配置包含全部部件")
+        else:
+            self.status.setText("配置摘要只含型号与规格，不含序列号和账户信息。")
 
     def _copy(self):
         if self.info is not None and self.info.summary():

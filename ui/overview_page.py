@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import math
+from datetime import datetime
 import os
 
 from PySide6.QtCore import Qt
@@ -19,7 +20,7 @@ from PySide6.QtWidgets import (
 )
 from qfluentwidgets import (
     CaptionLabel, StrongBodyLabel, BodyLabel,
-    FluentIcon as FIF, IconWidget, PushButton,
+    FluentIcon as FIF, IconWidget, PushButton, TransparentToolButton,
 )
 
 from core import sys_stats
@@ -388,6 +389,9 @@ class OverviewPage(BasePage):
         self._sys_drive = os.environ.get("SYSTEMDRIVE", "C:").upper()
         self._cpu_peak = 0.0
         self.latest_sample = None
+        self._sample_time = ""
+        self._last_disks = None
+        self._last_gpu = object()
         self._pending_render = False
         self._disk_rows: dict[str, _DiskRow] = {}
         self._disk_keys: tuple = ()
@@ -420,6 +424,12 @@ class OverviewPage(BasePage):
         self.copy_btn.setEnabled(False)
         self.copy_btn.clicked.connect(self._copy_snapshot)
         self.actions.addWidget(self.copy_btn)
+        self.reset_btn = TransparentToolButton(FIF.SYNC)
+        self.reset_btn.setAccessibleName("重新统计概览曲线")
+        self.reset_btn.setToolTip("重新统计本页曲线和 CPU 峰值，保留历史记录")
+        self.reset_btn.setEnabled(False)
+        self.reset_btn.clicked.connect(self._reset_history)
+        self.actions.addWidget(self.reset_btn)
 
         cfg = get_settings()
         self.set_history(cfg.history_points)
@@ -587,9 +597,9 @@ class OverviewPage(BasePage):
         data = self.latest_sample
         if not data:
             return
-        lines = []
+        lines = [f"采样时间 {self._sample_time}"]
         if cpu := data.get("cpu"):
-            lines.append(f"CPU {cpu.percent:.1f}%")
+            lines.append(f"CPU {cpu.percent:.1f}%　峰值 {self._cpu_peak:.1f}%")
         if mem := data.get("mem"):
             lines.append(f"内存 {mem.percent:.1f}%（{_gb(mem.used_bytes)} / {_gb(mem.total_bytes)} GB）")
         gpu = data.get("gpu")
@@ -603,6 +613,20 @@ class OverviewPage(BasePage):
         if lines:
             QApplication.clipboard().setText("\n".join(lines))
             notify(self, "success", "已复制系统概览", duration=1400)
+
+    def _reset_history(self):
+        for metric in (self.m_cpu, self.m_mem, self.m_gpu):
+            metric.chart.clear()
+        for card in (self.k_cpu, self.k_mem, self.k_gpu, self.k_net, self.k_disk, self.k_io):
+            card.spark.clear()
+        self.cores.clear()
+        self.net_chart.clear()
+        self.disk_chart.clear()
+        self._cpu_peak = 0.0
+        if self.latest_sample:
+            self._append_sample(self.latest_sample)
+            self._render(self.latest_sample)
+        notify(self, "success", "已重新统计本页曲线", "历史记录已保留", duration=1600)
 
     def set_animated(self, on: bool) -> None:
         for m in (self.m_cpu, self.m_gpu, self.m_mem):
@@ -628,6 +652,13 @@ class OverviewPage(BasePage):
     def update_data(self, data: dict) -> None:
         """曲线保持连续，隐藏时只记采样，回到本页再绘制最新一帧。"""
         self.latest_sample = data
+        self._sample_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        self._append_sample(data)
+        self._pending_render = not self.isVisible()
+        if not self._pending_render:
+            self._render(data)
+
+    def _append_sample(self, data: dict):
         cpu, mem, gpu, io = (data.get(k) for k in ("cpu", "mem", "gpu", "io"))
         if cpu is not None:
             self._cpu_peak = max(self._cpu_peak, float(cpu.percent))
@@ -645,12 +676,13 @@ class OverviewPage(BasePage):
             self.net_chart.push_values(io.net_down_bps, io.net_up_bps)
             self.k_net.spark.push_values(io.net_down_bps, io.net_up_bps)
             self.disk_chart.push_values(io.disk_read_bps, io.disk_write_bps)
-            # 磁盘迷你图以 100 MB/s 为满量程
-            self.k_disk.spark.push_values(min(100.0, (io.disk_read_bps + io.disk_write_bps) / 1024**2))
             self.k_io.spark.push_values(io.disk_read_bps, io.disk_write_bps)
-        self._pending_render = not self.isVisible()
-        if not self._pending_render:
-            self._render(data)
+        disks = data.get("disks")
+        if disks:
+            self.k_disk.spark.push_values(self._system_disk(disks).percent)
+
+    def _system_disk(self, disks):
+        return next((d for d in disks if d.mount.upper().startswith(self._sys_drive)), disks[0])
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
@@ -660,6 +692,7 @@ class OverviewPage(BasePage):
 
     def _render(self, data: dict) -> None:
         self.copy_btn.setEnabled(bool(data))
+        self.reset_btn.setEnabled(bool(data))
         cpu = data.get("cpu")
         mem = data.get("mem")
         gpu = data.get("gpu")
@@ -671,8 +704,13 @@ class OverviewPage(BasePage):
             self._update_cpu(cpu)
         if mem is not None:
             self._update_mem(mem)
-        self._update_gpu(gpu)
-        self._update_disks(disks)
+        # 轮询器会复用较慢的设备快照，仅在快照改变时更新关联控件。
+        if gpu != self._last_gpu:
+            self._update_gpu(gpu)
+            self._last_gpu = gpu
+        if disks != self._last_disks:
+            self._update_disks(disks)
+            self._last_disks = disks
         if io is not None:
             self._update_io(io)
         self._update_sys(sysinfo, cpu, gpu, mem)
@@ -819,8 +857,7 @@ class OverviewPage(BasePage):
             self.k_disk.pill.set_state("未上报", "gray")
             self.k_disk.sub.setText("等待磁盘数据")
 
-        sysd = next((d for d in disks if d.mount.upper().startswith(self._sys_drive)),
-                    disks[0] if disks else None)
+        sysd = self._system_disk(disks) if disks else None
         k = self.k_disk
         if sysd is not None:
             k.value.set_value(f"{sysd.percent:.0f}", "%")

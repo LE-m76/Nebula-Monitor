@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
 )
 from qfluentwidgets import (
     ScrollArea, TitleLabel, CaptionLabel, StrongBodyLabel, BodyLabel,
-    SimpleCardWidget, InfoBar, InfoBarPosition, IconWidget, qconfig,
+    SimpleCardWidget, InfoBar, InfoBarPosition, IconWidget, qconfig, ToolButton, FluentIcon,
 )
 
 from ui import theme
@@ -124,11 +124,30 @@ class BasePage(ScrollArea):
         self.vbox.setSpacing(16)
         root.addLayout(self.vbox)
         root.addStretch(1)
+        self._top_button = None
+        self.verticalScrollBar().valueChanged.connect(self._sync_top_button)
         self.apply_page_layout()
+
+    def _sync_top_button(self, *_):
+        viewport = self.viewport()
+        show = self.verticalScrollBar().value() > max(300, viewport.height() * .85)
+        if show and self._top_button is None:
+            button = ToolButton(FluentIcon.UP, viewport)
+            button.setFixedSize(36, 36)
+            button.setAccessibleName("回到顶部")
+            button.setToolTip("回到顶部")
+            button.clicked.connect(lambda: self.verticalScrollBar().setValue(0))
+            self._top_button = button
+        if self._top_button is not None:
+            if show:
+                self._top_button.move(viewport.width() - 56, viewport.height() - 54)
+                self._top_button.raise_()
+            self._top_button.setVisible(show)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self.apply_page_layout()
+        self._sync_top_button()
 
     def apply_page_layout(self):
         if not hasattr(self, "_page_header"):
@@ -149,7 +168,6 @@ class BasePage(ScrollArea):
         if self._page_header.direction() != direction:
             self._page_header.setDirection(direction)
             self._page_header.setStretch(0, 0 if wrap else 1)
-        self.view.update()
 
     def enableTransparentBackground(self) -> None:  # noqa: N802 (Qt 风格)
         self.setStyleSheet("QScrollArea{background: transparent; border: none;}")
@@ -194,6 +212,7 @@ class Card(SurfaceCard):
         # head 还没装到卡片上，提前显示无父控件的标签会创建独立窗口。
         self.hint_label = CaptionLabel(hint, self)
         self.hint_label.setTextColor(QColor("#63758D"), QColor("#98A9C0"))
+        self.hint_label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
         self.head.addWidget(self.hint_label)
         self.hint_label.setVisible(bool(hint))
         self.head.addStretch(1)
@@ -208,6 +227,8 @@ class Card(SurfaceCard):
         self._outer.addLayout(self.body)
 
     def set_hint(self, text: str) -> None:
+        if self.hint_label.text() == text:
+            return
         self.hint_label.setText(text)
         self.hint_label.setVisible(bool(text))
 

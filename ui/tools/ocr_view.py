@@ -660,6 +660,10 @@ class OcrView(ImageTextView):
         # 右：识别结果
         self.copy_btn = TransparentPushButton(FIF.COPY, "复制")
         self.copy_btn.clicked.connect(lambda: copy_text(self, self.input.toPlainText(), "识别结果"))
+        self.translate_btn = TransparentPushButton(FIF.LANGUAGE, "去翻译")
+        self.translate_btn.setToolTip("将文字带到翻译页，确认后再翻译")
+        self.translate_btn.clicked.connect(self._send_to_translate)
+        self.original.head_right.addWidget(self.translate_btn)
         self.original.head_right.addWidget(self.copy_btn)
         self.original.head_right.addWidget(self.clear_btn)
         self.input.setPlaceholderText("识别出的文字会显示在这里，可直接校对和编辑。")
@@ -711,6 +715,17 @@ class OcrView(ImageTextView):
     def _sync_text_actions(self, text):
         super()._sync_text_actions(text)
         self.copy_btn.setEnabled(not self._operation and bool(text.strip()))
+        self.translate_btn.setEnabled(self.copy_btn.isEnabled())
+
+    def _send_to_translate(self):
+        text = self.input.toPlainText()
+        target = self.hub.panels.get("translate")
+        if target and target.busy():
+            self._message("翻译页正在处理任务，请稍后重试。", kind="warn")
+            return
+        if text.strip():
+            self.hub.open_tool("translate")
+            self.hub.current_panel.import_text(text)
 
     def _recognized(self):
         self._message("识别完成，可编辑或复制文字。")

@@ -137,32 +137,19 @@ def apply_rename(plan):
 
 
 def scan_space(root, progress=None, cancel=None):
-    folders, largest, skipped, count = {}, [], 0, 0
-    base = Path(root).resolve()
-    for folder, dirs, files in os.walk(base, followlinks=False, onerror=lambda e: None):
-        if cancel and cancel.is_set():
-            break
-        dirs[:] = [d for d in dirs if not is_directory_link(Path(folder,d))]
-        for name in files:
-            p = Path(folder, name)
-            try:
-                if p.is_symlink():
-                    continue
-                size = p.stat().st_size
-                rel = p.relative_to(base)
-                group = rel.parts[0] if len(rel.parts)>1 else "（当前目录文件）"
-                folders[group] = folders.get(group, 0)+size
-                largest.append((size, str(p)))
-                if len(largest)>1000:
-                    largest = sorted(largest, reverse=True)[:100]
-                count += 1
-                if progress and count % 1000 == 0:
-                    progress(f"已扫描 {count:,} 个文件")
-            except OSError:
-                skipped += 1
-    return dict(folders=sorted(folders.items(), key=lambda r:r[1], reverse=True),
-                files=sorted(largest, reverse=True)[:100], count=count, skipped=skipped,
-                cancelled=bool(cancel and cancel.is_set()))
+    from core.space_scan import scan, ScanState
+
+    state = ScanState()
+    if cancel is not None:
+        state.cancel = cancel
+    result = scan(root, state, max_depth=1, top_n=100, progress=progress)
+    folders = [(child.name, child.size) for child in result.root.children if child.files]
+    if result.root.own_files:
+        folders.append(("（当前目录文件）", result.root.own_size))
+    files = [(size, path) for size, path, _ in result.top]
+    result.release()
+    return dict(folders=sorted(folders, key=lambda r: r[1], reverse=True), files=files,
+                count=result.files, skipped=result.skipped, cancelled=result.cancelled)
 
 
 def directory_listing(root, recursive=True, limit=100000):
@@ -192,7 +179,18 @@ def directory_tree(root, recursive=True, limit=100000, cancel=None):
     def walk(folder, depth):
         node = dict(name=folder.name or str(folder), dir=True, size=0, children=[])
         try:
-            entries = sorted(os.scandir(folder), key=lambda e: (not e.is_dir(follow_symlinks=False), e.name.casefold()))
+            entries = []
+            with os.scandir(folder) as iterator:
+                for entry in iterator:
+                    if cancel is not None and cancel.is_set():
+                        raise InterruptedError("已取消")
+                    if len(entries) >= limit - stats["count"]:
+                        stats["truncated"] = True
+                        break
+                    entries.append(entry)
+            entries.sort(key=lambda e: (not e.is_dir(follow_symlinks=False), e.name.casefold()))
+        except InterruptedError:
+            raise
         except OSError:
             stats["skipped"] += 1
             return node
@@ -220,6 +218,8 @@ def directory_tree(root, recursive=True, limit=100000, cancel=None):
                     stats["size"] += size
                     node["size"] += size
                     node["children"].append(dict(name=entry.name, dir=False, size=size))
+            except InterruptedError:
+                raise
             except OSError:
                 stats["skipped"] += 1
         return node

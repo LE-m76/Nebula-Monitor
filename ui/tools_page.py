@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 import threading
 
-from PySide6.QtCore import Qt, QRectF, QSize, QUrl, QEvent, Signal
+from PySide6.QtCore import Qt, QRectF, QSize, QUrl, QEvent, Signal, QTimer
 from PySide6.QtGui import (
     QColor, QDesktopServices, QIcon, QImage, QImageReader, QPainter, QPen,
     QPixmap,
@@ -24,7 +24,7 @@ from qfluentwidgets import (
     InfoBarPosition, PrimaryPushButton, ProgressBar, PushButton, RadioButton,
     SegmentedWidget, Slider, SpinBox, StrongBodyLabel, SubtitleLabel,
     SwitchButton, IndicatorPosition, TableWidget, TransparentPushButton,
-    TransparentToolButton, isDarkTheme, qconfig,
+    isDarkTheme, qconfig,
 )
 
 from ui import theme
@@ -55,10 +55,12 @@ def fmt_size(n: int) -> str:
     return f"{n / 1024 ** 3:.2f} GB"
 
 
-def load_thumbs(paths: list[str]) -> list[tuple[str, QImage]]:
+def load_thumbs(paths: list[str], cancel=None) -> list[tuple[str, QImage]]:
     """后台线程：用 QImageReader 按缩略尺寸解码（QImage 可跨线程）。"""
     out = []
     for p in paths:
+        if cancel is not None and cancel.is_set():
+            break
         try:
             reader = QImageReader(p)
             reader.setAutoTransform(True)
@@ -208,6 +210,7 @@ class DropZone(QWidget):
 
 # ================================================================ 页面
 class ImageConversionPanel(QWidget):
+    chip_changed = Signal(str, str)
     COLS = ("文件", "大小", "结果", "状态", "")
 
     def __init__(self, parent=None):
@@ -222,6 +225,13 @@ class ImageConversionPanel(QWidget):
         self._index: dict[str, int] = {}
         self._thumbs: dict[str, QIcon] = {}
         self._workers: list[TaskWorker] = []
+        self._collecting = False
+        self._thumb_cancel = threading.Event()
+        self._photo_icon = FIF.PHOTO.icon()
+        self._pending = []
+        self._add_timer = QTimer(self)
+        self._add_timer.setSingleShot(True)
+        self._add_timer.timeout.connect(self._append_batch)
         self._job: TaskWorker | None = None
         self._cancel = threading.Event()
         self._live: list = []
@@ -306,6 +316,7 @@ class ImageConversionPanel(QWidget):
             self.table.horizontalHeaderItem(col).setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.table.installEventFilter(self)
         self.table.cellActivated.connect(self._open_result)
+        self.table.cellClicked.connect(self._cell_clicked)
         self.stack.addWidget(self.table)
         card.body.addWidget(self.stack, 1)
 
@@ -532,36 +543,91 @@ class ImageConversionPanel(QWidget):
             self._add_paths([folder])
 
     def _add_paths(self, paths: list[str]) -> None:
-        """文件或文件夹，统一展开为图片列表。"""
-        files = image_convert.collect_images(paths, recursive=self.recursive_sw.isChecked())
-        if not files:
-            notify(self, "warning", "没有找到图片", "所选位置中没有受支持的图片文件")
+        if self._busy() or not paths:
             return
-        added = []
-        for f in files:
-            key = os.path.normcase(os.path.abspath(f))
-            if key in self._index:
-                continue
-            try:
-                size = os.path.getsize(f)
-            except OSError:
-                size = 0
-            self._index[key] = len(self._files)
-            self._files.append({"path": f, "size": size, "status": "wait",
-                                "detail": "", "dst": ""})
-            added.append(f)
-        if not added:
-            notify(self, "info", "已在列表中", "所选图片都已添加过")
+        self._collecting = True
+        self.chip_changed.emit("读取中", "blue")
+        self._cancel.clear()
+        self.source_card.setEnabled(False)
+        self.run_btn.setEnabled(True)
+        self.run_btn.setText("停止读取")
+        self.run_btn.setIcon(FIF.PAUSE)
+        self.status.setText("正在读取图片列表…")
+        recursive = self.recursive_sw.isChecked()
+        worker = TaskWorker(lambda: list(image_convert.iter_images(paths, recursive, self._cancel)))
+        worker.done.connect(self._start_append)
+        worker.failed.connect(self._read_failed)
+        worker.finished.connect(lambda: self._workers.remove(worker))
+        worker.finished.connect(worker.deleteLater)
+        self._workers.append(worker)
+        worker.start()
+
+    def _read_failed(self, msg):
+        self._finish_add()
+        notify(self, "error", "读取失败", msg)
+
+    def _start_append(self, files):
+        self._pending = files
+        self._next_row = 0
+        self._first_added = len(self._files)
+        self._append_batch()
+
+    def _append_batch(self):
+        # 分帧填充大批量文件，保持停止按钮和窗口事件可响应。
+        if self._cancel.is_set():
+            self._finish_add()
             return
+        stop = min(self._next_row + 100, len(self._pending))
         self.table.setUpdatesEnabled(False)
-        for f in added:
-            self._append_row(self._index[os.path.normcase(os.path.abspath(f))])
-        self.table.setUpdatesEnabled(True)
+        try:
+            for path, size in self._pending[self._next_row:stop]:
+                key = os.path.normcase(path)
+                if key in self._index:
+                    continue
+                index = len(self._files)
+                self._index[key] = index
+                self._files.append(dict(path=path, size=size, status="wait", detail="", dst=""))
+                self._append_row(index)
+        finally:
+            self.table.setUpdatesEnabled(True)
+        self._next_row = stop
+        if stop < len(self._pending):
+            self.status.setText(f"已读取 {stop:,} / {len(self._pending):,} 张")
+            self._add_timer.start(1)
+            return
+        first = self._first_added
+        count = stop
+        self._finish_add()
+        if first == len(self._files):
+            self.status.setText("所选图片已在列表中" if count else "没有可读取的图片，请检查格式和权限")
+        else:
+            self._load_thumbs([f["path"] for f in self._files[first:128]])
+
+    def _finish_add(self):
+        self._pending.clear()
+        self.chip_changed.emit("", "gray")
+        self._collecting = False
+        self.run_btn.setText("开始转换")
+        self.run_btn.setIcon(FIF.PLAY)
+        self.source_card.setEnabled(True)
         self._refresh_state()
-        self._load_thumbs(added)
+        if self._cancel.is_set():
+            self.status.setText(f"已停止读取，列表中有 {len(self._files)} 张图片")
+
+    def shutdown(self):
+        self._cancel.set()
+        self._thumb_cancel.set()
+        self._add_timer.stop()
+
+    def can_release(self):
+        return not self._busy() and not self._workers and not self._files
+
+    def _cell_clicked(self, row, column):
+        if column == 4 and not self._busy():
+            self._remove_rows([row])
 
     def _open_result(self, row: int, column: int) -> None:
-        if 0 <= row < len(self._files) and self._files[row]["dst"]:
+        if column != 4 and 0 <= row < len(self._files) and self._files[row]["dst"]:
             folder = os.path.dirname(self._files[row]["dst"])
             if not os.path.isdir(folder) or not QDesktopServices.openUrl(QUrl.fromLocalFile(folder)):
                 notify(self, "warning", "无法打开输出目录", folder)
@@ -572,7 +638,7 @@ class ImageConversionPanel(QWidget):
         self.table.insertRow(r)
         name = QTableWidgetItem(os.path.basename(item["path"]))
         name.setToolTip(os.path.normpath(item["path"]))
-        name.setIcon(self._thumbs.get(item["path"], FIF.PHOTO.icon()))
+        name.setIcon(self._photo_icon)
         self.table.setItem(r, 0, name)
         size = QTableWidgetItem(fmt_size(item["size"]))
         size.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
@@ -582,21 +648,18 @@ class ImageConversionPanel(QWidget):
         self.table.setItem(r, 2, result)
         self.table.setItem(r, 3, QTableWidgetItem())
         self._paint_status(r)
-        btn = TransparentToolButton(FIF.CLOSE)
-        btn.setFixedSize(28, 28)
-        btn.setIconSize(QSize(10, 10))
-        btn.setToolTip("从列表移除")
-        btn.clicked.connect(lambda _=False, b=btn: self._remove_by_button(b))
-        holder = QWidget()
-        hl = QHBoxLayout(holder)
-        hl.setContentsMargins(0, 0, 0, 0)
-        hl.addWidget(btn, 0, Qt.AlignCenter)
-        self.table.setCellWidget(r, 4, holder)
+        remove = QTableWidgetItem("×")
+        remove.setTextAlignment(Qt.AlignCenter)
+        remove.setToolTip("从列表移除，不删除原图")
+        self.table.setItem(r, 4, remove)
 
     def _load_thumbs(self, paths: list[str]) -> None:
-        w = TaskWorker(load_thumbs, paths[:500])
+        if not paths:
+            return
+        w = TaskWorker(load_thumbs, paths, self._thumb_cancel)
         w.done.connect(self._on_thumbs)
         w.finished.connect(lambda: self._workers.remove(w) if w in self._workers else None)
+        w.finished.connect(w.deleteLater)
         self._workers.append(w)
         w.start()
 
@@ -611,15 +674,6 @@ class ImageConversionPanel(QWidget):
                     it.setIcon(icon)
 
     # ------------------------------------------------------------ 移除
-    def _remove_by_button(self, btn) -> None:
-        if self._busy():
-            return
-        for r in range(self.table.rowCount()):
-            holder = self.table.cellWidget(r, 4)
-            if holder is not None and holder.isAncestorOf(btn):
-                self._remove_rows([r])
-                return
-
     def _remove_rows(self, rows: list[int]) -> None:
         for r in sorted(set(rows), reverse=True):
             if 0 <= r < len(self._files):
@@ -635,6 +689,8 @@ class ImageConversionPanel(QWidget):
     def _clear(self) -> None:
         if self._busy():
             return
+        self._thumb_cancel.set()
+        self._thumb_cancel = threading.Event()
         self._files.clear()
         self._thumbs.clear()
         self._index.clear()
@@ -716,13 +772,13 @@ class ImageConversionPanel(QWidget):
 
     # ------------------------------------------------------------ 转换
     def _busy(self) -> bool:
-        return self._job is not None
+        return self._collecting or self._job is not None
 
     def _run_or_cancel(self) -> None:
         if self._busy():
             self._cancel.set()
             self.run_btn.setEnabled(False)
-            self.status.setText("正在停止，当前图片完成后结束…")
+            self.status.setText("正在停止读取…" if self._collecting else "正在停止，当前图片完成后结束…")
             return
         self._run()
 
@@ -754,10 +810,12 @@ class ImageConversionPanel(QWidget):
         self.run_btn.setIcon(FIF.PAUSE)
         self.source_card.setEnabled(False)
 
+        self.chip_changed.emit("转换中", "blue")
         self._job = TaskWorker(self._convert_all, paths, params, with_progress=True)
         self._job.progress.connect(self._on_progress)
         self._job.done.connect(self._on_done)
         self._job.failed.connect(lambda msg: self._on_done(None, msg))
+        self._job.finished.connect(self._job.deleteLater)
         self._job.start()
 
     def _convert_all(self, paths: list[str], params: dict, progress) -> list:
@@ -800,6 +858,8 @@ class ImageConversionPanel(QWidget):
         if self._job is not None:
             self._job.wait(200)
         self._job = None
+        self.chip_changed.emit("", "gray")
+        self._live = []
         self.progress.hide()
         self.run_btn.setText("开始转换")
         self.run_btn.setIcon(FIF.PLAY)

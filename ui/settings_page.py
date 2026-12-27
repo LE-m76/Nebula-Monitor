@@ -349,10 +349,10 @@ MEM_ITEMS = [
 ]
 
 DISK_ITEMS = [
-    ("disk_user_temp", "用户临时文件", "当前用户 %TEMP% 目录", FIF.DOCUMENT),
-    ("disk_windows_temp", "系统临时文件", "Windows\\Temp 目录", FIF.FOLDER),
+    ("disk_user_temp", "用户临时文件", "本地 Temp 目录，保留最近 7 天", FIF.DOCUMENT),
+    ("disk_windows_temp", "系统临时文件", "Windows\\Temp 目录，保留最近 7 天", FIF.FOLDER),
     ("disk_thumbnails", "缩略图缓存", "删除后资源管理器会自动重建", FIF.PHOTO),
-    ("disk_browser_cache", "浏览器缓存", "Edge / Chrome / Firefox 网页缓存，不含书签与密码", FIF.GLOBE),
+    ("disk_browser_cache", "浏览器缓存", "Edge / Chrome / Brave / Firefox，保留最近 1 天", FIF.GLOBE),
     ("disk_windows_update", "Windows 更新缓存", "已下载的更新安装包，不影响已安装补丁", FIF.UPDATE),
     ("disk_delivery_optimization", "传递优化缓存", "Windows 更新的 P2P 分发缓存", FIF.CLOUD_DOWNLOAD),
     ("disk_crash_dumps", "崩溃转储与错误报告", "程序崩溃转储与 Windows 错误报告", FIF.FEEDBACK),
@@ -395,7 +395,17 @@ class SettingsPage(BasePage):
         self._expanded_before_search = {}
         self.search.textChanged.connect(self._filter_settings)
         self.search.installEventFilter(self)
+        self.search.returnPressed.connect(self._focus_match)
         QShortcut(QKeySequence.Find, self).activated.connect(self.focus_search)
+
+    def _focus_match(self):
+        card = getattr(self, "_first_match", None)
+        if self.search.text().strip() and card:
+            self.ensureWidgetVisible(card, 0, 12)
+            for widget in card.findChildren(QWidget):
+                if widget.isVisible() and widget.isEnabled() and widget.focusPolicy() & Qt.TabFocus:
+                    widget.setFocus(Qt.TabFocusReason)
+                    break
 
     def focus_search(self) -> None:
         self.verticalScrollBar().setValue(0)
@@ -407,6 +417,7 @@ class SettingsPage(BasePage):
         if terms and not self._expanded_before_search:
             self._expanded_before_search = {c: c.isExpand for c in (self.mem_card, self.disk_card)}
         matched = 0
+        self._first_match = None
         for group in self._groups:
             count = 0
             for card in group.findChildren(QWidget, options=Qt.FindDirectChildrenOnly):
@@ -420,6 +431,8 @@ class SettingsPage(BasePage):
                     continue
                 index = f"{group.titleLabel.text()} {text}".casefold()
                 show = all(term in index for term in terms)
+                if show and self._first_match is None:
+                    self._first_match = card
                 card.setVisible(show)
                 if show and isinstance(card, SwitchGroupCard):
                     card.setExpand(True if terms else self._expanded_before_search.get(card, card.isExpand))
@@ -601,6 +614,11 @@ class SettingsPage(BasePage):
             FIF.INFO, "Nebula Monitor",
             f"版本 {APP_VERSION} · 轻量的 Windows 系统监控与优化工具", link, g))
 
+        keys = PushButton(FIF.INFO, "查看快捷键", g)
+        keys.clicked.connect(self._show_shortcuts)
+        g.addSettingCard(ButtonCard(FIF.SEARCH, "键盘快捷键",
+                                    "搜索、刷新、工具切换与截图翻译", keys, g))
+
         open_btn = PushButton(FIF.FOLDER, "打开配置目录", g)
         open_btn.clicked.connect(lambda: QDesktopServices.openUrl(
             QUrl.fromLocalFile(os.path.dirname(config.CONFIG_PATH))))
@@ -616,6 +634,16 @@ class SettingsPage(BasePage):
         g.addSettingCard(ButtonCard(FIF.SYNC, "恢复默认设置",
                                     "将全部选项还原为初始值（不改变开机自启状态）",
                                     reset_btn, g))
+
+    def _show_shortcuts(self):
+        box = MessageBox("常用快捷键", "Ctrl+K     搜索页面和工具\nCtrl+,      打开设置\n"
+                         "F5            刷新当前监控或重新扫描\nCtrl+F      页内查找（支持搜索的页面）\n"
+                         "Ctrl+Alt+Q     截图翻译\nCtrl+Enter     翻译输入的文字\n"
+                         "Esc          返回工具列表或关闭搜索", self.window())
+        box.cancelButton.hide()
+        box.yesButton.setText("知道了")
+        box.exec()
+        box.deleteLater()
 
     def show_update_dialog(self):
         from ui.update_dialog import UpdateDialog

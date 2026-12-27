@@ -81,10 +81,12 @@ def _cpu_model_cached() -> str:
 _cpu_static: dict = {}
 
 
-def collect_cpu() -> CpuStats:
+def collect_cpu(*, detailed=True) -> CpuStats:
     """采集 CPU；核心数等静态信息只读一次，频率每 5 秒刷新一次。"""
     stats = CpuStats()
     stats.percent = psutil.cpu_percent(interval=0.0)
+    if not detailed:
+        return stats
     if "logical" not in _cpu_static:
         logical = psutil.cpu_count(logical=True) or 0
         _cpu_static["logical"] = logical

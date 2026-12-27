@@ -641,7 +641,11 @@ class OptimizePage(BasePage):
         self._temp_bytes: int | None = None
         self._temp_scanning = False
         self._stop_scan = Event()
-        self._temp_scanned_at = 0.0
+        self._temp_scanned_at = float("-inf")
+        self._check_timer = QTimer(self)
+        self._check_timer.setSingleShot(True)
+        self._check_timer.setInterval(250)
+        self._check_timer.timeout.connect(self._check_when_visible)
         self._startup: tuple[int, int] | None = None
         self._last: dict | None = None
         self._probe_busy = False
@@ -984,6 +988,11 @@ class OptimizePage(BasePage):
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
         self._relayout(force=True)
+        self._check_timer.start()
+
+    def _check_when_visible(self):
+        if not self.isVisible() or self._running or self._stop_scan.is_set():
+            return
         if not self._plan_loaded:
             self._plan_loaded = True
             self._load_plan()
@@ -997,12 +1006,14 @@ class OptimizePage(BasePage):
                     or self._autostart_busy() or self._workers)
 
     def shutdown(self) -> None:
+        self._check_timer.stop()
         self._stop_scan.set()
 
     # ------------------------------------------------------------ 通用
     def _start(self, w: TaskWorker) -> TaskWorker:
         self._workers.append(w)
         w.finished.connect(lambda: self._workers.remove(w) if w in self._workers else None)
+        w.finished.connect(w.deleteLater)
         w.start()
         return w
 
@@ -1019,6 +1030,8 @@ class OptimizePage(BasePage):
 
     # ------------------------------------------------------------ 健康概览
     def _refresh_snapshot(self) -> None:
+        self._check_timer.stop()
+        self._plan_loaded = True
         self._run_probe()
         self._scan_temp()
         self._load_plan()
@@ -1347,6 +1360,16 @@ class OptimizePage(BasePage):
         if not any(tasks.values()):
             notify(self, "warning", "提示", "请至少选择一项")
             return
+        if tasks.get("temp"):
+            confirm = MessageBox("确认清理临时文件？",
+                                 "将永久删除用户和系统临时目录中超过 7 天的文件以及缩略图缓存。"
+                                 "如需先查看文件明细，请前往清理页。", self.window())
+            confirm.yesButton.setText("继续优化")
+            confirm.cancelButton.setText("取消")
+            accepted = confirm.exec()
+            confirm.deleteLater()
+            if not accepted:
+                return
         self._running = True
         self._sync_refresh()
         self._t0 = time.monotonic()

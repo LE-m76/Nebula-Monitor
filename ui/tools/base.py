@@ -20,7 +20,7 @@ from qfluentwidgets import (
     CaptionLabel, BodyLabel, StrongBodyLabel, SubtitleLabel, TitleLabel, PushButton,
     PrimaryPushButton, TransparentPushButton, TransparentToolButton, PillPushButton,
     IndeterminateProgressRing, FluentIcon as FIF, isDarkTheme, qconfig, ToolTipFilter,
-    ToolTipPosition,
+    ToolTipPosition, ComboBox,
 )
 
 from ui import theme
@@ -290,6 +290,14 @@ class ToolHeader(QWidget):
         back_row.setContentsMargins(0, 0, 0, 0)
         back_row.addWidget(self.back_btn)
         back_row.addStretch(1)
+        self.favorite = StarButton(self)
+        self.favorite.setFocusPolicy(Qt.StrongFocus)
+        back_row.addWidget(self.favorite)
+        self.switcher = ComboBox(self)
+        self.switcher.setAccessibleName("切换工具")
+        self.switcher.setToolTip("直接切换工具，保留当前输入")
+        self.switcher.setMinimumWidth(156)
+        back_row.addWidget(self.switcher)
         root.addLayout(back_row)
         row = QHBoxLayout()
         row.setSpacing(16)
@@ -312,6 +320,7 @@ class ToolHeader(QWidget):
         self.badge.set_icon(icon, key)
         self.title.setText(title)
         self.desc.setText(description)
+        self.desc.setToolTip(description)
 
     def set_chip(self, text: str = "", kind: str = "gray") -> None:
         if text:
@@ -352,6 +361,7 @@ class ToolView(QWidget):
                 button.setText(busy_text)
         worker = TaskWorker(fn, *args, with_progress=progress is not None)
         self._tasks.append(worker)
+        self.chip_changed.emit("处理中", "blue")
         worker.done.connect(done)
         worker.failed.connect(on_error or (lambda msg: notify(self, "error", "操作失败", msg)))
         if progress is not None:
@@ -364,6 +374,8 @@ class ToolView(QWidget):
                     button.setText(restore)
             if worker in self._tasks:
                 self._tasks.remove(worker)
+            if not self._tasks:
+                self.chip_changed.emit("", "gray")
             worker.deleteLater()
         worker.finished.connect(finished)
         if on_finished is not None:

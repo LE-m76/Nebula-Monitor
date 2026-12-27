@@ -9,7 +9,7 @@ from ui.common import TaskWorker
 
 
 def device_key(row):
-    return row.get("address") or row.get("device_id") or row.get("name") or ""
+    return row.get("container") or row.get("address") or row.get("device_id") or row.get("name") or ""
 
 
 def known_level(row):
@@ -29,7 +29,7 @@ class BluetoothMonitor(QObject):
         super().__init__(parent)
         self.timer = QTimer(self)
         self.timer.setInterval(300_000)
-        self.timer.timeout.connect(self.refresh)
+        self.timer.timeout.connect(self.refresh_if_stale)
         self.rows = None
         self.timestamp = 0.0
         self.seen_at = ""
@@ -55,13 +55,18 @@ class BluetoothMonitor(QObject):
             else:
                 self._check_levels()
 
+    def refresh_if_stale(self):
+        # 设备页与托盘定时器可能在几秒内先后触发；手动刷新始终立即执行。
+        if self.rows is None or time.monotonic() - self.timestamp >= 20:
+            self.refresh()
+
     def refresh(self):
         if self.busy or self._stop.is_set():
             return
         from core.windows_tools import bluetooth_devices
-        self.started.emit()
         worker = TaskWorker(bluetooth_devices, parent=self, cancel=self._stop)
         self._worker = worker
+        self.started.emit()
         worker.done.connect(self._loaded)
         worker.failed.connect(self._failed)
         worker.finished.connect(self._finished)
@@ -87,6 +92,7 @@ class BluetoothMonitor(QObject):
 
     def _check_levels(self):
         low = []
+        self._warned.intersection_update(device_key(row) for row in self.rows)
         for row in self.rows:
             key = device_key(row)
             level = known_level(row)

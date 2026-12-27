@@ -1,7 +1,7 @@
 """全局快速跳转，按需创建目标页面。"""
 from PySide6.QtCore import QEvent, QSize, Qt
 from PySide6.QtWidgets import QListWidgetItem
-from qfluentwidgets import CaptionLabel, ListWidget, MessageBoxBase, SearchLineEdit
+from qfluentwidgets import CaptionLabel, ListWidget, MessageBoxBase, SearchLineEdit, SegmentedWidget
 
 from core.config import get_settings
 
@@ -40,6 +40,11 @@ class QuickJump(MessageBoxBase):
         self.search.setAccessibleName("搜索页面或工具")
         self.search.installEventFilter(self)
         self.viewLayout.addWidget(self.search)
+        self.scope = SegmentedWidget()
+        for key, title in (("all", "全部"), ("pages", "页面"), ("tools", "工具"), ("starred", "收藏")):
+            self.scope.addItem(key, title)
+        self.scope.setCurrentItem("all")
+        self.viewLayout.addWidget(self.scope)
         self.results = ListWidget()
         self.results.setIconSize(QSize(18, 18))
         self._max_height = max(90, min(parent.height() - 194, 320))
@@ -47,6 +52,7 @@ class QuickJump(MessageBoxBase):
         self.viewLayout.addWidget(self.results)
         self.hint = CaptionLabel()
         self.viewLayout.addWidget(self.hint)
+        self.scope.currentItemChanged.connect(lambda *_: self._filter(self.search.text()))
         self.search.textChanged.connect(self._filter)
         self.search.returnPressed.connect(self._choose)
         self.results.itemClicked.connect(self._choose)
@@ -61,12 +67,18 @@ class QuickJump(MessageBoxBase):
     def _filter(self, value):
         terms = value.lower().split()
         self.results.clear()
-        matches = [entry for entry in self.entries
+        scope = self.scope.currentRouteKey()
+        cfg = get_settings()
+        entries = self.entries
+        if scope == "starred":
+            entries = [item for item in entries if item[0] in cfg.favorite_tools]
+        elif scope in ("pages", "tools"):
+            entries = [item for item in entries if (item[3] == "页面") == (scope == "pages")]
+        matches = [entry for entry in entries
                    if all(word in " ".join((entry[0], *entry[2:])).lower() for word in terms)]
         if terms:
             matches.sort(key=lambda item: (not item[2].startswith(terms[0]), terms[0] not in item[2]))
         else:
-            cfg = get_settings()
             priority = cfg.favorite_tools + cfg.recent_tools
             matches.sort(key=lambda item: priority.index(item[0]) if item[0] in priority else len(priority))
         for key, icon, title, group, _ in matches:
@@ -76,7 +88,8 @@ class QuickJump(MessageBoxBase):
         self.results.setCurrentRow(0)
         self.results.setFixedHeight(min(self._max_height, max(1, len(matches)) * 40 + 4))
         self.results.setVisible(bool(matches))
-        self.hint.setText("↑ ↓ 选择     Enter 打开     Esc 关闭" if matches else "没有匹配项，试试“翻译”或“网速”")
+        empty = "还没有收藏，在工具页点击星标添加" if scope == "starred" and not entries else "没有匹配项，试试其他关键词"
+        self.hint.setText(f"{len(matches)} 项     ↑ ↓ 选择     Enter 打开     Esc 关闭" if matches else empty)
 
     def _choose(self, *_):
         current = self.results.currentItem()

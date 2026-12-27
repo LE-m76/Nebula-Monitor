@@ -20,3 +20,6 @@ tools/*.err
 .idea/
 Thumbs.db
 desktop.ini
+
+# 厂商缩略图仅供本地使用
+/assets/device_photos/

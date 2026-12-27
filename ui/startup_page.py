@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
 )
 from qfluentwidgets import (
     Action, CaptionLabel, FluentIcon as FIF, IndicatorPosition, PushButton, RoundMenu,
-    SearchLineEdit, SegmentedWidget, SubtitleLabel, SwitchButton, isDarkTheme, qconfig,
+    SearchLineEdit, SegmentedWidget, SubtitleLabel, SwitchButton, TransparentToolButton, isDarkTheme, qconfig,
 )
 
 from core.windows_tools import startup_entries, toggle_startup
@@ -163,8 +163,10 @@ class StartupRow(QWidget):
         col.setSpacing(1)
         col.addStretch(1)
         self.name = ElidedStrongLabel("")
+        self.name.setTextFormat(Qt.PlainText)
         col.addWidget(self.name)
         self.command = ElidedCaptionLabel("", mode=Qt.ElideMiddle)
+        self.command.setTextFormat(Qt.PlainText)
         self.command.setTextColor(QColor("#8F9BAD"), QColor("#7D8797"))
         col.addWidget(self.command)
         col.addStretch(1)
@@ -173,7 +175,11 @@ class StartupRow(QWidget):
         lay.addWidget(self.missing)
         self.scope = StatusPill("", "gray")
         lay.addWidget(self.scope)
-        lay.addSpacing(6)
+        self.copy_btn = TransparentToolButton(FIF.COPY)
+        self.copy_btn.setFixedSize(30, 30)
+        self.copy_btn.setToolTip("复制启动命令")
+        self.copy_btn.clicked.connect(lambda: self.page.copy_command(self.row))
+        lay.addWidget(self.copy_btn)
         self.switch = SwitchButton(indicatorPos=IndicatorPosition.RIGHT)
         self.switch.setOnText("已启用")
         self.switch.setOffText("已禁用")
@@ -191,6 +197,9 @@ class StartupRow(QWidget):
         cmd = str(row.get("command") or "")
         self.command.setText(cmd)
         self.command.setToolTip(cmd)
+        self.copy_btn.setAccessibleName(f"复制 {row.get('name', '')} 启动命令")
+        self.copy_btn.setEnabled(bool(cmd))
+        self.switch.setAccessibleName(f"{row.get('name', '')} 开机启动")
         self.missing.setVisible(bool(row.get("target")) and not row.get("exists", True))
         machine = row.get("scope") == MACHINE
         self.scope.set_state(row.get("scope", ""), "blue" if machine else "gray")
@@ -198,11 +207,12 @@ class StartupRow(QWidget):
                               else "写入 HKEY_CURRENT_USER，只影响当前用户")
         self.set_busy(self.page.busy())
         self._set_switch(enabled)
-        self.switch.setToolTip("关闭后开机不再自动启动，可随时重新打开" if enabled
+        self.switch.setToolTip("需要管理员权限才能修改此项" if machine and not self.page._admin else
+                               "关闭后开机不再自动启动，可随时重新打开" if enabled
                                else "已由 Nebula Monitor 禁用，打开即可恢复")
 
     def set_busy(self, busy: bool) -> None:
-        self.switch.setEnabled(not busy)
+        self.switch.setEnabled(not busy and (self.row.get("scope") != MACHINE or self.page._admin))
 
     def _set_switch(self, checked: bool) -> None:
         """程序化设置开关：不发信号，滑块直接到位（不播放动画，避免刷新时状态看起来不一致）。"""
@@ -297,7 +307,8 @@ class StartupPage(FeaturePage):
         self.search.setPlaceholderText("搜索名称、命令或范围  Ctrl+F")
         self.search.setAccessibleName("搜索启动项")
         QShortcut(QKeySequence.Find, self).activated.connect(self._focus_search)
-        QShortcut(QKeySequence.Refresh, self).activated.connect(self.refresh)
+        QShortcut(QKeySequence(Qt.Key_Escape), self, self._clear_filters,
+                  context=Qt.WidgetWithChildrenShortcut)
         self.search.textChanged.connect(self._render)
         bar.addWidget(self.search, 1)
         self.filter = SegmentedWidget()
@@ -316,10 +327,19 @@ class StartupPage(FeaturePage):
         c.body.addWidget(self.list_box)
         self.empty = EmptyState("正在读取启动项…", "", FIF.POWER_BUTTON, 170)
         c.body.addWidget(self.empty)
+        self.clear_filters = PushButton("清空筛选")
+        self.clear_filters.clicked.connect(self._clear_filters)
+        self.clear_filters.hide()
+        c.body.addWidget(self.clear_filters, 0, Qt.AlignHCenter)
         self.list_box.hide()
         self.vbox.addWidget(c)
 
     # ------------------------------------------------------------ 数据
+    def _clear_filters(self):
+        self.search.clear()
+        self.filter.setCurrentItem("all")
+        self._focus_search()
+
     def _focus_search(self):
         self.search.setFocus()
         self.search.selectAll()
@@ -383,16 +403,18 @@ class StartupPage(FeaturePage):
 
     def _visible_rows(self) -> list[dict]:
         key = self.filter.currentRouteKey() or "all"
-        text = self.search.text().strip().casefold()
+        words = self.search.text().casefold().split()
         out = []
         for r in self.rows:
             if key == "on" and r.get("disabled") or key == "off" and not r.get("disabled"):
                 continue
             if key == "missing" and not (r.get("target") and not r.get("exists", True)):
                 continue
-            if text and not any(text in str(r.get(field, "")).casefold()
-                                for field in ("name", "command", "target", "scope")):
-                continue
+            if words:
+                searchable = " ".join(str(r.get(field, "")) for field in ("name", "command", "target", "scope"))
+                searchable = searchable.casefold()
+                if not all(word in searchable for word in words):
+                    continue
             out.append(r)
         return out
 
@@ -400,17 +422,20 @@ class StartupPage(FeaturePage):
         if not self._loaded_once:
             return
         rows = self._visible_rows()
-        self.list_card.set_hint(f"显示 {len(rows)} / {len(self.rows)} 项 · 右键打开位置或复制命令")
+        self.list_card.set_hint(f"{len(rows)} / {len(self.rows)} 项 · 右键定位")
         # 复用现有行控件，避免每次刷新都重建（图标已缓存）
         while len(self._row_widgets) < len(rows):
             w = StartupRow(self, rows[len(self._row_widgets)])
             self._row_widgets.append(w)
             self.list_lay.addWidget(w)
-        for w in self._row_widgets[len(rows):]:
+        # 输入筛选条件不会反复销毁/创建控件，仅在扫描结果确实减少时回收多余行。
+        for w in self._row_widgets[len(self.rows):]:
             self.list_lay.removeWidget(w)
             w.hide()
             w.deleteLater()
-        del self._row_widgets[len(rows):]
+        del self._row_widgets[len(self.rows):]
+        for w in self._row_widgets[len(rows):]:
+            w.hide()
         for i, (w, r) in enumerate(zip(self._row_widgets, rows)):
             w.first = i == 0
             w.set_row(r)
@@ -418,6 +443,7 @@ class StartupPage(FeaturePage):
         self.list_box.setFixedHeight(len(rows) * StartupRow.HEIGHT)
         self.list_box.setVisible(bool(rows))
         self.empty.setVisible(not rows)
+        self.clear_filters.setVisible(bool(self.rows) and not rows)
         if not rows:
             if not self.rows:
                 self.empty.set_state("没有启动项", "注册表 Run 键中没有开机自动运行的程序", FIF.POWER_BUTTON)
@@ -477,9 +503,11 @@ class StartupPage(FeaturePage):
         menu.addAction(Action(FIF.COPY, "复制命令", triggered=lambda: self.copy_command(row)))
         menu.addSeparator()
         enabled = not row.get("disabled")
-        action = Action(FIF.POWER_BUTTON, "禁用" if enabled else "恢复",
-                        triggered=lambda: widget.switch.setChecked(not enabled))
-        action.setEnabled(not self.busy())
+        def toggle():
+            if widget.row is row and widget.switch.isEnabled():
+                widget.switch.setChecked(not enabled)
+        action = Action(FIF.POWER_BUTTON, "禁用" if enabled else "恢复", triggered=toggle)
+        action.setEnabled(widget.switch.isEnabled())
         menu.addAction(action)
         menu.exec(pos)
         menu.deleteLater()

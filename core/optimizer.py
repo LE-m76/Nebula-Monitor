@@ -128,7 +128,7 @@ _LAST_RUN_FILE = "optimize_last.json"
 
 def temp_size(*, cancel=None) -> int:
     """一键优化「清理临时文件」可处理的体积（只读扫描）。"""
-    return sum(max(t.size_bytes, 0) for t in disk_cleaner.scan(keys=_TEMP_KEYS, cancel=cancel))
+    return sum(max(t.size_bytes, 0) for t in disk_cleaner.scan(keys=_TEMP_KEYS, cancel=cancel, snapshot=False))
 
 
 def startup_counts() -> tuple[int, int]:
@@ -244,17 +244,21 @@ def run_optimization(
             targets = disk_cleaner.scan(keys=_TEMP_KEYS)
             freed = 0
             removed = 0
+            skipped = 0
             for t in targets:
                 if t.size_bytes <= 0:
                     continue
                 res = disk_cleaner.clean_target(t)
                 freed += res["freed_bytes"]
                 removed += res["removed_files"]
+                skipped += res["skipped_files"]
                 say(f"  {t.label}：{fmt_bytes(res['freed_bytes'])}，{res['removed_files']} 项")
             freed_total += freed
-            say(f"  临时文件：共释放 {fmt_bytes(freed)}，删除 {removed} 项")
-            report.append({"name": "临时文件", "ok": True, "freed": freed})
-            mark("temp", "done", f"释放 {fmt_bytes(freed)}")
+            say(f"  临时文件：共释放 {fmt_bytes(freed)}，删除 {removed} 项，跳过 {skipped} 项")
+            ok = not skipped or bool(removed)
+            report.append({"name": "临时文件", "ok": ok, "freed": freed, "skipped": skipped})
+            detail = f"释放 {fmt_bytes(freed)}" + (f" · 跳过 {skipped} 项" if skipped else "")
+            mark("temp", "done" if ok else "failed", detail)
         except Exception as exc:  # noqa: BLE001
             say(f"  临时文件：失败（{exc.__class__.__name__}）")
             report.append({"name": "临时文件", "ok": False})

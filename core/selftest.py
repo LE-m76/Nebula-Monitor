@@ -60,6 +60,16 @@ def run(destination):
             app.processEvents()
             time.sleep(.01)
     try:
+        try:
+            from core.device_catalog import CATALOG
+            from core.device_photos import _model, download_gallery
+            from core.safe_delete import delete_verified
+            assert callable(delete_verified) and callable(download_gallery)
+            assert len(CATALOG) == 34
+            assert _model("VGN V98 Pro V3 BT2") in CATALOG and _model("MX Master 3S") in CATALOG
+            report["device_photo_models"] = len(CATALOG)
+        except Exception as exc:
+            report["errors"].append(f"设备图库或清理模块: {exc!r}")
         for name,*_ in PAGES:
             try:
                 win.goto(name)

@@ -10,7 +10,7 @@ from PySide6.QtGui import QColor, QDesktopServices, QFont, QLinearGradient, QPai
 from PySide6.QtWidgets import QApplication, QGridLayout, QHBoxLayout, QSizePolicy, QVBoxLayout, QWidget
 from qfluentwidgets import (
     BodyLabel, CaptionLabel, FluentIcon as FIF, IconWidget, PrimaryPushButton, PushButton,
-    SimpleCardWidget, SubtitleLabel, qconfig,
+    SimpleCardWidget, SubtitleLabel, TransparentToolButton, qconfig,
 )
 
 from core.battery import BatteryInfo, read_battery
@@ -119,6 +119,8 @@ class ChargeTrend(QWidget):
         super().__init__(parent)
         self.points = deque(maxlen=capacity)
         self._spec = "GREEN"
+        self._hover = None
+        self.setMouseTracking(True)
         self.setFixedHeight(46)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         qconfig.themeChanged.connect(self.update)
@@ -132,7 +134,24 @@ class ChargeTrend(QWidget):
 
     def clear(self) -> None:
         self.points.clear()
+        self._hover = None
         self.update()
+
+    def mouseMoveEvent(self, event):
+        if len(self.points) >= 2:
+            t0, t1 = self.points[0][0], self.points[-1][0]
+            x = max(0, min(1, (event.position().x() - 1) / max(1, self.width() - 2)))
+            target = t0 + x * (t1 - t0)
+            nearest = min(self.points, key=lambda pair: abs(pair[0] - target))
+            if nearest != self._hover:
+                self._hover = nearest
+                self.update()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event):
+        self._hover = None
+        self.update()
+        super().leaveEvent(event)
 
     def paintEvent(self, _e) -> None:
         p = QPainter(self)
@@ -185,6 +204,19 @@ class ChargeTrend(QWidget):
         p.setPen(Qt.NoPen)
         p.setBrush(color)
         p.drawEllipse(pts[-1], 3, 3)
+        if self._hover in self.points:
+            pt = pts[self.points.index(self._hover)]
+            p.drawEllipse(pt, 4, 4)
+            p.setFont(num_font(12))
+            elapsed = round(self._hover[0] - t0)
+            label = f"{elapsed // 60:02d}:{elapsed % 60:02d}  {self._hover[1]:.1f}%"
+            width = p.fontMetrics().horizontalAdvance(label) + 16
+            x = pt.x() + 8 if pt.x() + width + 8 < w else pt.x() - width - 8
+            box = QRectF(max(0, x), (h - 24) / 2, width, 24)
+            p.setBrush(resolve_color("TEXT"))
+            p.drawRoundedRect(box, 6, 6)
+            p.setPen(resolve_color("CARD"))
+            p.drawText(box, Qt.AlignCenter, label)
         p.end()
 
 
@@ -304,6 +336,12 @@ class BatteryPage(FeaturePage):
         self.trend_delta.setTextColor(*_MUTED)
         self.trend_delta.setFont(num_font(12))
         trend_head.addWidget(self.trend_delta)
+        self.reset_trend = TransparentToolButton(FIF.SYNC)
+        self.reset_trend.setFixedSize(28, 28)
+        self.reset_trend.setAccessibleName("重新记录电量曲线")
+        self.reset_trend.setToolTip("从当前电量重新记录，悬停曲线查看读数")
+        self.reset_trend.clicked.connect(self._restart_trend)
+        trend_head.addWidget(self.reset_trend)
         card.body.addLayout(trend_head)
         self.trend = ChargeTrend()
         card.body.addWidget(self.trend)
@@ -460,8 +498,19 @@ class BatteryPage(FeaturePage):
         query = partial(read_battery, previous=previous, cancel=self.cancel)
         self.run(query, self._render, self.refresh_btn, on_error=self._failed)
 
+    def _restart_trend(self):
+        self.trend.clear()
+        self.trend_delta.clear()
+        if self.info is not None:
+            self.trend.push(self.info.percent, _level_spec(self.info.percent))
+        self.reset_trend.setEnabled(False)
+
     def _failed(self, _message):
         if self.cancel.is_set():
+            return
+        if self.info and self.info.present and self.isVisible():
+            self.status.setText("读取失败，保留上次数据，10 秒后重试。")
+            self.timer.start()
             return
         self.status.setText("电池读取失败，请稍后刷新。")
         if self.info is None:
@@ -531,8 +580,9 @@ class BatteryPage(FeaturePage):
         self.percent.set_color("TEXT" if data.percent is None or data.percent >= 20 else spec)
         self.headline.setText(headline)
 
-        if data.rate_mw:
-            self.power.set("充电功率" if data.rate_mw > 0 else "放电功率", f"{abs(data.rate_mw) / 1000:.1f}", "W")
+        if data.rate_mw is not None:
+            power = "充电功率" if data.rate_mw > 0 else "放电功率" if data.rate_mw < 0 else "充放电功率"
+            self.power.set(power, f"{abs(data.rate_mw) / 1000:.1f}", "W")
         else:
             self.power.set("充放电功率", "—")
         self.source.set("供电方式", "外接电源" if data.online else "电池" if data.online is False else "—")
@@ -545,6 +595,7 @@ class BatteryPage(FeaturePage):
         if self.isVisible():
             self.trend.push(data.percent, spec)
         pts = self.trend.points
+        self.reset_trend.setEnabled(len(pts) >= 2)
         if len(pts) >= 2:
             delta = pts[-1][1] - pts[0][1]
             elapsed = round(pts[-1][0] - pts[0][0])
@@ -597,6 +648,8 @@ class BatteryPage(FeaturePage):
                                 ("剩余容量", data.remaining_mwh)):
             if capacity is not None:
                 lines.append(f"{label} {capacity / 1000:.2f} Wh")
+        if self.trend_delta.text():
+            lines.append(f"电量变化 {self.trend_delta.text()}")
         if data.cycles is not None:
             lines.append(f"循环次数 {data.cycles} 次")
         QApplication.clipboard().setText("\n".join(lines))
